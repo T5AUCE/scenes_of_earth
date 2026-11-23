@@ -11,8 +11,18 @@ const hooks = registerHooks({
     return next(specifier, context);
   },
 });
-const { MAX_TILE_CACHE_SIZE, MAX_TILE_CACHE_ZOOM_LEVELS, TILE_SIZE_PX, warmHiddenRaster } =
-  await import("./map.ts").finally(() => hooks.deregister());
+const {
+  MAX_TILE_CACHE_SIZE,
+  MAX_TILE_CACHE_ZOOM_LEVELS,
+  TILE_SIZE_PX,
+  shouldCancelPendingTiles,
+  warmHiddenRaster,
+} = await import("./map.ts").finally(() => hooks.deregister());
+
+test("pending tile requests cancel while zooming unless the diagnostic flag keeps them", () => {
+  assert.equal(shouldCancelPendingTiles(""), true);
+  assert.equal(shouldCancelPendingTiles("?cancelPending=0"), false);
+});
 
 test("the tile cache cap covers both desktop viewports", () => {
   assert.equal(MAX_TILE_CACHE_ZOOM_LEVELS, 8);

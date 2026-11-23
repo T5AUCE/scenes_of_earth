@@ -4,9 +4,14 @@ import { demPoolHas } from "../gpu/dem/pool-registry";
 import {
   BASEMAP_SOURCE_ID,
   DWELL_ANCESTOR_TILES_PER_LEVEL,
+  DWELL_CHILD_TILES,
+  DWELL_GRANDCHILD_TILES,
+  DWELL_REQUEST_CAP,
   basemapDescriptor,
   clipViewportToBbox,
   dwellWarmTiles,
+  inverseMercatorY,
+  mercatorY,
   scenePyramidTiles,
   tileInScene,
   type BasemapDescriptor,
@@ -46,6 +51,7 @@ interface BasemapTileManager {
 interface BasemapTileId {
   key?: number;
   overscaledZ: number;
+  wrap?: number;
   canonical?: WarmTile & { z: number };
   scaledTo?: (zoom: number) => BasemapTileId | undefined;
 }
@@ -125,7 +131,7 @@ export function basemapPreloadSource(map: BasemapMap, bbox: Bbox): PreloadSource
       const loaded = new Set(loadable.map(({ tile }) => tileUrl(basemap.template, tile)));
       const downloads = toBasemapTasks(
         basemap,
-        dwellTilesForBbox(viewport, bbox, fittedZoom, currentZoom),
+        basemapDwellTiles(viewport, bbox, fittedZoom, currentZoom),
       ).filter((task) => !loaded.has(task.key));
       if (loadable.length === 0) return downloads;
 
@@ -193,6 +199,94 @@ function dwellTilesForBbox(
   return dwellWarmTiles(clipped, fittedZoom, currentZoom).filter((tile) => tileInScene(tile, bbox));
 }
 
+/**
+ * The basemap dwell downloads with widened ancestor levels, so the download fallback covers
+ * a zoom-out when the tile manager cannot load. Levels below the prepared ancestors and the
+ * child levels keep the resting viewport, and the shared cap still truncates children first.
+ */
+function basemapDwellTiles(
+  viewport: DwellViewport,
+  bbox: Bbox,
+  fittedZoom: number,
+  currentZoom: number,
+): WarmTile[] {
+  const clipped = clipViewportToBbox(viewport, bbox);
+  if (clipped === null) return [];
+
+  const current = Math.floor(currentZoom);
+  const first = Math.max(0, Math.floor(fittedZoom));
+  const warmed: WarmTile[] = [];
+  const collect = (zoom: number, limit: number, shouldWiden: boolean): void => {
+    const bounds = shouldWiden
+      ? clipWidenedViewportToBbox(widenedViewport(viewport, currentZoom, zoom), bbox)
+      : clipped;
+    if (!bounds) return;
+
+    warmed.push(
+      ...warmTilesForZoom(bounds.west, bounds.south, bounds.east, bounds.north, zoom, limit),
+    );
+  };
+
+  for (let zoom = first; zoom < current; zoom += 1) {
+    collect(zoom, DWELL_ANCESTOR_TILES_PER_LEVEL, zoom >= current - BASEMAP_ANCESTOR_LEVELS);
+  }
+
+  collect(current + 1, DWELL_CHILD_TILES, false);
+  collect(current + 2, DWELL_GRANDCHILD_TILES, false);
+
+  return warmed.slice(0, DWELL_REQUEST_CAP).filter((tile) => tileInScene(tile, bbox));
+}
+
+/**
+ * The viewport a lower zoom exposes, so a zoom-out finds those tiles already parsed. The
+ * span grows by one doubling per level around the centre in Mercator space, matching how
+ * the map itself stretches the view, and unwrapped longitudes keep antimeridian scenes whole.
+ */
+function widenedViewport(
+  viewport: DwellViewport,
+  currentZoom: number,
+  targetZoom: number,
+): DwellViewport {
+  const scale = 2 ** (currentZoom - targetZoom);
+  const span =
+    viewport.east >= viewport.west
+      ? viewport.east - viewport.west
+      : viewport.east - viewport.west + 360;
+  const centreLng =
+    viewport.east >= viewport.west
+      ? (viewport.west + viewport.east) / 2
+      : (viewport.west + viewport.east + 360) / 2;
+  const halfSpan = (span / 2) * scale;
+  const centreY = (mercatorY(viewport.south) + mercatorY(viewport.north)) / 2;
+  const halfHeight = ((mercatorY(viewport.south) - mercatorY(viewport.north)) / 2) * scale;
+
+  return {
+    west: centreLng - halfSpan,
+    east: centreLng + halfSpan,
+    south: inverseMercatorY(centreY + halfHeight),
+    north: inverseMercatorY(centreY - halfHeight),
+  };
+}
+
+/**
+ * Clip a widened ancestor viewport to the scene bbox. A span of at least 360 degrees covers
+ * every longitude, so the scene keeps its own interval while latitude still intersects
+ * normally, because the shared helper would otherwise discard the level.
+ */
+function clipWidenedViewportToBbox(viewport: DwellViewport, bbox: Bbox): DwellViewport | null {
+  const span =
+    viewport.east >= viewport.west
+      ? viewport.east - viewport.west
+      : viewport.east - viewport.west + 360;
+  if (span < 360) return clipViewportToBbox(viewport, bbox);
+
+  const south = Math.max(viewport.south, bbox[1]);
+  const north = Math.min(viewport.north, bbox[3]);
+  if (south > north) return null;
+
+  return { west: bbox[0], east: bbox[2], south, north };
+}
+
 function ancestorLevels(currentZoom: number): number[] {
   const current = Math.floor(currentZoom);
   const levels: number[] = [];
@@ -209,11 +303,13 @@ function ancestorTilesForBbox(
   bbox: Bbox,
   currentZoom: number,
 ): WarmTile[] {
-  const clipped = clipViewportToBbox(viewport, bbox);
-  if (clipped === null) return [];
+  if (clipViewportToBbox(viewport, bbox) === null) return [];
 
   return ancestorLevels(currentZoom)
     .flatMap((zoom) => {
+      const clipped = clipWidenedViewportToBbox(widenedViewport(viewport, currentZoom, zoom), bbox);
+      if (clipped === null) return [];
+
       return warmTilesForZoom(
         clipped.west,
         clipped.south,
@@ -263,8 +359,11 @@ class BasemapAncestorLoader {
       const manager = basemapTileManager(this.map);
       if (!manager?._addTile) return [];
 
+      const shown = shownTileIds(manager);
+      const builder = borrowTileIdBuilder(shown);
+
       return tiles.flatMap((tile) => {
-        const tileId = liveAncestorId(manager, tile);
+        const tileId = liveAncestorId(shown, tile) ?? builtTileId(builder, tile);
         return tileId ? [{ tile, tileId }] : [];
       });
     } catch {
@@ -361,16 +460,106 @@ function basemapTileManager(map: BasemapMap): BasemapTileManager | null {
   );
 }
 
-// A tile id is only built from a shown tile, because MapLibre offers no public way to make one.
-function liveAncestorId(manager: BasemapTileManager, tile: WarmTile): BasemapTileId | null {
+/** The tile ids the map currently shows, so neighbours can still borrow their constructor. */
+function shownTileIds(manager: BasemapTileManager): BasemapTileId[] {
+  const shown: BasemapTileId[] = [];
+
   for (const id of manager.getIds?.() ?? []) {
-    const shown = manager.getTileByID?.(id)?.tileID;
-    const ancestor = shown && shown.overscaledZ >= tile.z ? shown.scaledTo?.(tile.z) : undefined;
+    const tileId = manager.getTileByID?.(id)?.tileID;
+    if (tileId) shown.push(tileId);
+  }
+
+  return shown;
+}
+
+// A tile id is first scaled down from a shown tile, because MapLibre offers no public way to make one.
+function liveAncestorId(shown: BasemapTileId[], tile: WarmTile): BasemapTileId | null {
+  for (const id of shown) {
+    const ancestor = id.overscaledZ >= tile.z ? id.scaledTo?.(tile.z) : undefined;
     const canonical = ancestor?.canonical;
 
     if (canonical?.z === tile.z && canonical.x === tile.x && canonical.y === tile.y) {
       return ancestor!;
     }
+  }
+
+  return null;
+}
+
+/** A tile-id constructor borrowed from a shown tile, so neighbours without a shown descendant still load. */
+type TileIdBuilder = new (
+  overscaledZ: number,
+  wrap: number,
+  z: number,
+  x: number,
+  y: number,
+) => BasemapTileId;
+
+/**
+ * Borrow the tile-id constructor from a shown tile. The probe rebuilds a shown id and
+ * compares its key, zoom, and world copy, because a renamed private class must fall back
+ * to downloads instead of sending unusable ids to the tile manager.
+ */
+function borrowTileIdBuilder(shown: BasemapTileId[]): TileIdBuilder | null {
+  const sample = shown.find((id) => id.overscaledZ > 0 || (id.wrap ?? 0) !== 0) ?? shown[0];
+  const canonical = sample?.canonical;
+  if (!sample || !canonical) return null;
+
+  try {
+    const build = sample.constructor;
+    if (typeof build !== "function") return null;
+
+    const probe = new (build as TileIdBuilder)(
+      sample.overscaledZ,
+      sample.wrap ?? 0,
+      canonical.z,
+      canonical.x,
+      canonical.y,
+    );
+    const probeCanonical = probe.canonical;
+
+    if (
+      probe.key !== sample.key
+      || probe.overscaledZ !== sample.overscaledZ
+      || (probe.wrap ?? 0) !== (sample.wrap ?? 0)
+      || probeCanonical?.z !== canonical.z
+      || probeCanonical?.x !== canonical.x
+      || probeCanonical?.y !== canonical.y
+    ) {
+      return null;
+    }
+
+    return build as TileIdBuilder;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build a neighbour id directly when no shown tile covers the target. The zoom and world
+ * copy are checked before accepting the id, because a failure only skips the managed
+ * load while ordinary downloads still fetch the tile.
+ */
+function builtTileId(builder: TileIdBuilder | null, tile: WarmTile): BasemapTileId | null {
+  if (!builder) return null;
+
+  try {
+    const built = new builder(tile.z, 0, tile.z, tile.x, tile.y);
+    const canonical = built.canonical;
+
+    if (
+      built.overscaledZ !== tile.z
+      || (built.wrap ?? 0) !== 0
+      || canonical?.z !== tile.z
+      || canonical?.x !== tile.x
+      || canonical?.y !== tile.y
+    ) {
+      return null;
+    }
+
+    return built;
+  } catch {
+    // An unusable id only skips the managed load, because downloads still fetch the tile.
   }
 
   return null;

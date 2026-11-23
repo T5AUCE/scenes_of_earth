@@ -70,11 +70,13 @@ export function createMap(container: string): MapLibreMap {
   ensureWorkerCount();
 
   const ratio = cappedPixelRatio(location.search, devicePixelRatio());
+  const cancelPending = shouldCancelPendingTiles(location.search);
   const map = new MapLibreMap({
     container,
     style: BASEMAP_STYLE,
     ...WORLD_VIEW,
     ...(ratio === undefined ? {} : { pixelRatio: ratio }),
+    ...(cancelPending ? {} : { cancelPendingTileRequestsWhileZooming: false }),
     maxTileCacheZoomLevels: MAX_TILE_CACHE_ZOOM_LEVELS,
     maxTileCacheSize: MAX_TILE_CACHE_SIZE,
     attributionControl: false,
@@ -84,6 +86,15 @@ export function createMap(container: string): MapLibreMap {
   map.addControl(new AttributionControl({ compact: false }), "bottom-left");
 
   return map;
+}
+
+/**
+ * Return whether zooming should cancel pending tile requests, read from the address bar.
+ * `cancelPending=0` turns cancellation off so a zoom trial can compare it with the default.
+ * Exported for tests.
+ */
+export function shouldCancelPendingTiles(search: string): boolean {
+  return new URLSearchParams(search).get("cancelPending") !== "0";
 }
 
 /**
