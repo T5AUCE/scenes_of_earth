@@ -49,8 +49,9 @@ test("runs slice the right ring of a multi-polygon with holes", () => {
       [2, 2, 4, 0],
     ]),
     0,
-  )!;
+  );
 
+  // The hole and the second polygon end in coast stretches that join their runs into rings.
   assert.deepEqual(
     lines.features.map((feature) => feature.geometry.coordinates),
     [
@@ -59,6 +60,8 @@ test("runs slice the right ring of a multi-polygon with holes", () => {
         [10, 10],
       ],
       [
+        [4, 4],
+        [4, 2],
         [2, 2],
         [2, 4],
         [4, 4],
@@ -67,6 +70,14 @@ test("runs slice the right ring of a multi-polygon with holes", () => {
         [30, 10],
         [20, 10],
         [20, 0],
+        [30, 0],
+        [30, 10],
+      ],
+      [
+        [10, 10],
+        [0, 10],
+        [0, 0],
+        [10, 0],
       ],
     ],
   );
@@ -79,9 +90,8 @@ test("runs meeting at the ring start join into one line", () => {
       [0, 3, 4, 0],
     ]),
     0,
-  )!;
+  );
 
-  assert.equal(lines.features.length, 1);
   assert.deepEqual(lines.features[0].geometry.coordinates, [
     [0, 10],
     [0, 0],
@@ -113,9 +123,8 @@ test("runs meeting at a concave ring start join into one line", () => {
       ],
     },
   };
-  const lines = borderLines(concave, 0)!;
+  const lines = borderLines(concave, 0);
 
-  assert.equal(lines.features.length, 1);
   assert.deepEqual(lines.features[0].geometry.coordinates, [
     [10, 5],
     [5, 5],
@@ -130,12 +139,11 @@ test("runs of different kinds meeting at the ring start stay separate", () => {
       [0, 3, 4, 1],
     ]),
     0,
-  )!;
+  );
 
-  assert.equal(lines.features.length, 2);
   assert.deepEqual(
     lines.features.map((feature) => feature.properties.disputed),
-    [0, 1],
+    [0, 1, 0, 0, 0],
   );
 });
 
@@ -146,26 +154,60 @@ test("disputed runs carry the flag that the dashed layer filters on", () => {
       [0, 1, 2, 1],
     ]),
     0,
-  )!;
+  );
 
   assert.deepEqual(
     lines.features.map((feature) => feature.properties.disputed),
-    [0, 1],
+    [0, 1, 0, 0],
   );
 });
 
 test("the antimeridian shift moves the sliced vertices like the mask rings", () => {
-  const lines = borderLines(landFeature([[2, 0, 1, 0]]), -360)!;
+  const lines = borderLines(landFeature([[2, 0, 1, 0]]), -360);
 
   assert.deepEqual(lines.features[0].geometry.coordinates, [
+    [-330, 0],
+    [-330, 10],
+    [-340, 10],
     [-340, 0],
     [-330, 0],
   ]);
 });
 
-test("a scene without runs has no border lines and an empty list has none to draw", () => {
-  assert.equal(borderLines(landFeature(undefined), 0), null);
-  assert.deepEqual(borderLines(landFeature([]), 0)!.features, []);
+test("ring stretches outside the runs become solid coast lines", () => {
+  const lines = borderLines(landFeature([[0, 1, 2, 1]]), 0);
+  const [dashed, ...coast] = lines.features;
+
+  assert.equal(dashed.properties.disputed, 1);
+  assert.deepEqual(dashed.geometry.coordinates, [
+    [10, 0],
+    [10, 10],
+  ]);
+  assert.deepEqual(
+    coast.map((feature) => feature.properties.disputed),
+    [0, 0, 0],
+  );
+  assert.deepEqual(coast[0].geometry.coordinates, [
+    [10, 10],
+    [0, 10],
+    [0, 0],
+    [10, 0],
+  ]);
+});
+
+test("a bundle without runs or with an empty list draws every ring as one solid line", () => {
+  for (const runs of [undefined, []]) {
+    const lines = borderLines(landFeature(runs), 0);
+
+    assert.deepEqual(
+      lines.features.map((feature) => feature.geometry.coordinates),
+      [FIRST_EXTERIOR, FIRST_HOLE, SECOND_EXTERIOR],
+    );
+    assert.deepEqual(
+      lines.features.map((feature) => feature.properties.disputed),
+      [0, 0, 0],
+    );
+  }
 });
 
 test("a run that points outside its ring is skipped", () => {
@@ -176,14 +218,14 @@ test("a run that points outside its ring is skipped", () => {
       [0, 0, 1, 0],
     ]),
     0,
-  )!;
+  );
 
-  assert.equal(lines.features.length, 1);
+  assert.equal(lines.features.length, 3);
 });
 
 test("the lines draw from one unsimplified source with a dashed disputed layer", () => {
   const map = makeMap();
-  const lines = borderLines(landFeature([[0, 0, 1, 0]]), 0)!;
+  const lines = borderLines(landFeature([[0, 0, 1, 0]]), 0);
 
   addBorders(map as never, lines, { ...OUTLINE, widthPx: 1.5 }, "outline");
 
@@ -206,7 +248,7 @@ test("the lines draw from one unsimplified source with a dashed disputed layer",
 test("an outline change repaints both border lines", () => {
   const map = makeMap();
 
-  addBorders(map as never, borderLines(landFeature([]), 0)!, OUTLINE, "outline");
+  addBorders(map as never, borderLines(landFeature([]), 0), OUTLINE, "outline");
   applyBorders(map as never, { shown: false, color: "#123456", widthPx: 3 });
 
   for (const id of BORDER_LAYER_IDS) {
@@ -221,7 +263,7 @@ test("an outline change repaints both border lines", () => {
 
 test("a second add repaints the mounted lines instead of doubling them", () => {
   const map = makeMap();
-  const lines = borderLines(landFeature([]), 0)!;
+  const lines = borderLines(landFeature([]), 0);
 
   addBorders(map as never, lines, OUTLINE, "outline");
   addBorders(map as never, lines, { ...OUTLINE, widthPx: 3 }, "outline");
@@ -234,7 +276,7 @@ test("the mount check follows the lines and removal drops the source too", () =>
   const map = makeMap();
 
   assert.equal(bordersMounted(map as never), false);
-  addBorders(map as never, borderLines(landFeature([]), 0)!, OUTLINE, "outline");
+  addBorders(map as never, borderLines(landFeature([]), 0), OUTLINE, "outline");
   assert.equal(bordersMounted(map as never), true);
 
   removeBorders(map as never);

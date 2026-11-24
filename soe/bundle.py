@@ -19,7 +19,7 @@ from .sources import REQUEST_STEP, SOURCE_ROLE, SOURCES, STOP_COUNT, Dataset
 
 __all__ = ["COLOUR_PATTERN", "MIN_STOPS", "STOP_COUNT", "STYLE_KINDS", "validate"]
 
-VERSION = "0.9"
+VERSION = "1.0"
 
 BOUNDARY_SOURCE_FIELDS = ("licence_url", "attribution", "citation", "modified")
 LAND_SOURCE = "osm_land"  # key in SOURCES of the land polygons that cut areas are made from

@@ -16,10 +16,10 @@ registerHooks({
 });
 
 import { entryStats, isPreloadDisabled } from "./dev-stats.ts";
-import { DEFAULT_OUTLINE, outlineWidthRamp, storeMapDetailsShown } from "./display-state.ts";
+import { DEFAULT_OUTLINE, storeMapDetailsShown } from "./display-state.ts";
 import { REVEAL_MS } from "./entry-curtain.ts";
 import { BORDER_DISPUTED_ID, BORDER_LINE_ID, BORDER_SOURCE_ID } from "./layers/borders.ts";
-import { COAST_STROKE_ID, INLAND_WATER_ID, OCEAN_COVER_ID } from "./layers/geology-water.ts";
+import { INLAND_WATER_ID } from "./layers/geology-water.ts";
 import { currentScenePreload } from "./layers/tile-prefetch.ts";
 import { assertSameNode } from "./testing/dom-assert.ts";
 import {
@@ -195,6 +195,9 @@ test("basemap geometry stays below scene data with the mask above both", async (
     "highway-shield-non-us",
     "label_city",
     FADE_ID,
+    BORDER_LINE_ID,
+    BORDER_DISPUTED_ID,
+    COAST_MASK_ID,
     "soe-area-outline",
   ]);
 
@@ -218,46 +221,32 @@ test("basemap geometry stays below scene data with the mask above both", async (
   );
 });
 
-test("the ocean cover sits above scene data with the coast stroke and masks above it", async () => {
+test("the borders and coast masks sit above scene data with the outline on top", async () => {
   const harness = createHarness();
-  const { order, waterFilter } = seedOceanBasemap(harness);
+  const { order } = seedOceanBasemap(harness);
 
   harness.enter();
   harness.data.resolve();
   harness.geometry.resolve(FEATURE);
   await settle();
 
-  assert.ok(order.indexOf("overview") < order.indexOf(OCEAN_COVER_ID));
-  assert.ok(order.indexOf(MASK_ID) < order.indexOf(OCEAN_COVER_ID));
-  assert.ok(order.indexOf(FADE_ID) < order.indexOf(OCEAN_COVER_ID));
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(COAST_MASK_ID));
+  assert.ok(order.indexOf("overview") < order.indexOf(BORDER_LINE_ID));
+  assert.ok(order.indexOf(MASK_ID) < order.indexOf(BORDER_LINE_ID));
+  assert.ok(order.indexOf(FADE_ID) < order.indexOf(BORDER_LINE_ID));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
   assert.ok(order.indexOf(MASK_ID) < order.indexOf("label_city"));
   assert.ok(order.indexOf("label_city") < order.indexOf(FADE_ID));
   assert.ok(order.indexOf(FADE_ID) < order.indexOf("soe-area-outline"));
-
-  const cover = harness.map.layers.get(OCEAN_COVER_ID) as unknown as Record<string, unknown>;
-
-  assert.equal(cover.source, "openmaptiles");
-  assert.equal(cover["source-layer"], "water");
-  assert.deepEqual(cover.paint, { "fill-color": "#faf8f3", "fill-opacity": 1 });
-  assert.deepEqual(cover.filter, ["all", waterFilter, ["==", ["get", "class"], "ocean"]]);
-  assert.equal(harness.map.sources.size, 1);
+  assert.equal(harness.map.sources.size, 2);
   assert.ok(harness.map.sources.has("openmaptiles"));
-  assert.equal(harness.map.filters.has(OCEAN_COVER_ID), false);
-
-  const stroke = harness.map.layers.get(COAST_STROKE_ID) as unknown as Record<string, unknown>;
-
-  assert.equal(stroke.source, "openmaptiles");
-  assert.equal(stroke["source-layer"], "water");
-  assert.deepEqual(stroke.filter, ["all", waterFilter, ["==", ["get", "class"], "ocean"]]);
+  assert.equal(harness.map.getLayer("soe-ocean-cover"), undefined);
+  assert.equal(harness.map.getLayer("soe-coast-stroke"), undefined);
 
   harness.mode.exit();
   await settle();
 
-  assert.equal(harness.map.getLayer(OCEAN_COVER_ID), undefined);
-  assert.equal(harness.map.getLayer(COAST_STROKE_ID), undefined);
+  assert.equal(harness.map.getLayer(BORDER_LINE_ID), undefined);
   assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
   assert.equal(harness.map.getLayer(MASK_ID), undefined);
   assert.equal(harness.map.getLayer(FADE_ID), undefined);
@@ -346,8 +335,6 @@ test("inland water stays above scene data below the mask through entry and exit"
   await settle();
 
   assert.equal(harness.map.getLayer(INLAND_WATER_ID), undefined);
-  assert.equal(harness.map.getLayer(OCEAN_COVER_ID), undefined);
-  assert.equal(harness.map.getLayer(COAST_STROKE_ID), undefined);
   assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
   assert.equal(harness.map.getLayer(MASK_ID), undefined);
   assert.equal(harness.map.getLayer(FADE_ID), undefined);
@@ -359,8 +346,8 @@ test("inland water stays above scene data below the mask through entry and exit"
           MASK_ID,
           FADE_ID,
           INLAND_WATER_ID,
-          OCEAN_COVER_ID,
-          COAST_STROKE_ID,
+          BORDER_LINE_ID,
+          BORDER_DISPUTED_ID,
           COAST_MASK_ID,
           ...DATA_IDS,
           "contours-ft",
@@ -379,7 +366,7 @@ test("inland water stays above scene data below the mask through entry and exit"
   storeMapDetailsShown(false);
 });
 
-test("sea labels stay below the fade with the coast stack above the ocean cover", async () => {
+test("sea labels stay below the fade with the coast stack above scene data", async () => {
   const harness = createHarness();
   const { order } = seedOceanBasemap(harness);
 
@@ -392,10 +379,9 @@ test("sea labels stay below the fade with the coast stack above the ocean cover"
   assert.ok(order.indexOf("water_name_point_label") < order.indexOf(FADE_ID));
   assert.ok(order.indexOf("water_name_line_label") < order.indexOf(FADE_ID));
   assert.ok(order.indexOf("water_name_point_label") < order.indexOf("water_name_line_label"));
-  assert.ok(order.indexOf("water_name_point_label") < order.indexOf(OCEAN_COVER_ID));
+  assert.ok(order.indexOf("water_name_point_label") < order.indexOf(BORDER_LINE_ID));
   assert.ok(order.indexOf(FADE_ID) < order.indexOf("soe-area-outline"));
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(COAST_MASK_ID));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
 });
 
@@ -410,14 +396,13 @@ test("the outline sits above the mask, the fade, and the coast stack", async () 
 
   assert.ok(order.indexOf(MASK_ID) < order.indexOf("soe-area-outline"));
   assert.ok(order.indexOf(FADE_ID) < order.indexOf("soe-area-outline"));
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf("soe-area-outline"));
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(COAST_MASK_ID));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf("soe-area-outline"));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
   assert.ok(order.indexOf("water_name_point_label") < order.indexOf(FADE_ID));
 });
 
-test("a later layer update keeps new symbols below the ocean and the coast below the outline", async () => {
+test("a later layer update keeps new symbols below the masks and the coast below the outline", async () => {
   const harness = createHarness();
   const { order } = seedOceanBasemap(harness);
 
@@ -434,10 +419,9 @@ test("a later layer update keeps new symbols below the ocean and the coast below
   harness.onUnits!("ft", { terrain: "ft" }, ["relief", "contours-ft", "rain", "overview"]);
 
   assert.ok(order.indexOf("contours-ft") < order.indexOf(MASK_ID));
-  assert.ok(order.indexOf("contours-ft") < order.indexOf(OCEAN_COVER_ID));
+  assert.ok(order.indexOf("contours-ft") < order.indexOf(BORDER_LINE_ID));
   assert.ok(order.indexOf(MASK_ID) < order.indexOf("soe-area-outline"));
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(COAST_MASK_ID));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
   assert.ok(order.indexOf(FADE_ID) < order.indexOf("soe-area-outline"));
   assert.ok(order.indexOf("water_name_point_label") < order.indexOf("water_name_line_label"));
@@ -471,6 +455,8 @@ test("the border runs replace the outline under the coast mask at every zoom", a
           geometry: {
             type: "LineString",
             coordinates: [
+              [42, 5],
+              [33, 5],
               [33, -5],
               [42, -5],
               [42, 5],
@@ -482,8 +468,6 @@ test("the border runs replace the outline under the coast mask at every zoom", a
   });
   assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "none");
 
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(BORDER_LINE_ID));
   assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(BORDER_DISPUTED_ID));
   assert.ok(order.indexOf(BORDER_DISPUTED_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
@@ -497,7 +481,7 @@ test("the border runs replace the outline under the coast mask at every zoom", a
   assert.equal(harness.map.getSource(BORDER_SOURCE_ID), undefined);
 });
 
-test("a scene with border runs keeps the outline when the basemap has no coast", async () => {
+test("a scene with border runs draws them even when the basemap has no water", async () => {
   const harness = createHarness();
   harness.map.layers.set("soe-area-outline", {
     id: "soe-area-outline",
@@ -509,11 +493,11 @@ test("a scene with border runs keeps the outline when the basemap has no coast",
   harness.geometry.resolve(withRuns([[0, 0, 2, 0]]));
   await settle();
 
-  assert.equal(harness.map.getLayer(BORDER_LINE_ID), undefined);
-  assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "visible");
+  assert.ok(harness.map.getLayer(BORDER_LINE_ID));
+  assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "none");
 });
 
-test("a scene without border runs keeps the outline above the mask", async () => {
+test("a scene without border runs draws its whole outline as a solid line", async () => {
   const harness = createHarness();
   seedOceanBasemap(harness, { boundary: true });
 
@@ -522,26 +506,29 @@ test("a scene without border runs keeps the outline above the mask", async () =>
   harness.geometry.resolve(FEATURE);
   await settle();
 
-  assert.equal(harness.map.getLayer(BORDER_LINE_ID), undefined);
-  assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "visible");
+  assert.deepEqual(
+    (harness.map.sources.get(BORDER_SOURCE_ID) as { data: { features: unknown[] } }).data.features,
+    [
+      {
+        type: "Feature",
+        properties: { disputed: 0 },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [33, -5],
+            [42, -5],
+            [42, 5],
+            [33, 5],
+            [33, -5],
+          ],
+        },
+      },
+    ],
+  );
+  assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "none");
 });
 
-test("an inland city without border runs keeps its outline", async () => {
-  const harness = createHarness();
-  seedOceanBasemap(harness);
-
-  harness.enter();
-  harness.data.resolve();
-  harness.geometry.resolve(FEATURE);
-  await settle();
-
-  assert.equal(harness.map.getLayer(BORDER_LINE_ID), undefined);
-  assert.equal(harness.map.getLayer(BORDER_DISPUTED_ID), undefined);
-  assert.equal(harness.map.getSource(BORDER_SOURCE_ID), undefined);
-  assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "visible");
-});
-
-test("an island with no land borders draws no border line", async () => {
+test("an island with no land borders draws its coast as the border line", async () => {
   const harness = createHarness();
   seedOceanBasemap(harness);
 
@@ -550,66 +537,47 @@ test("an island with no land borders draws no border line", async () => {
   harness.geometry.resolve(withRuns([]));
   await settle();
 
-  assert.deepEqual(
-    (harness.map.sources.get(BORDER_SOURCE_ID) as { data: { features: unknown[] } }).data.features,
-    [],
-  );
+  const { features } = (
+    harness.map.sources.get(BORDER_SOURCE_ID) as {
+      data: { features: { properties: { disputed: number } }[] };
+    }
+  ).data;
+
+  assert.equal(features.length, 1);
+  assert.equal(features[0].properties.disputed, 0);
   assert.ok(harness.map.getLayer(BORDER_LINE_ID));
-  assert.ok(harness.map.getLayer(COAST_STROKE_ID));
   assert.equal(harness.map.getLayer("soe-area-outline")!.layout.visibility, "none");
 });
 
-test("the ocean cover mounts inside the curtain and keeps its paint", async () => {
+test("the borders and the coast mask mount inside the curtain", async () => {
   const harness = phasedHarness();
   seedOceanBasemap(harness);
-
-  const painted: [string, string][] = [];
-  const stub = harness.map as unknown as Record<string, unknown>;
-  const originalSetPaint = harness.map.setPaintProperty.bind(harness.map);
-  stub.setPaintProperty = (id: string, name: string, value: unknown) => {
-    painted.push([id, name]);
-    return originalSetPaint(id, name, value);
-  };
 
   harness.enter();
   await settle();
   await finishPreparation(harness);
 
-  assert.equal(harness.map.getLayer(OCEAN_COVER_ID), undefined);
+  assert.equal(harness.map.getLayer(BORDER_LINE_ID), undefined);
+  assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
 
   harness.land();
   await settle();
 
-  assert.equal(harness.map.getLayer(OCEAN_COVER_ID), undefined);
+  assert.equal(harness.map.getLayer(BORDER_LINE_ID), undefined);
+  assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
 
   harness.curtain!.cover();
 
-  assert.ok(harness.map.getLayer(OCEAN_COVER_ID));
-  assert.deepEqual(
-    painted.filter(([id]) => id === OCEAN_COVER_ID),
-    [],
-  );
-  assert.deepEqual(
-    (harness.map.layers.get(OCEAN_COVER_ID) as unknown as Record<string, unknown>).paint,
-    { "fill-color": "#faf8f3", "fill-opacity": 1 },
-  );
+  assert.ok(harness.map.getLayer(BORDER_LINE_ID));
+  assert.ok(harness.map.getLayer(COAST_MASK_ID));
 
   harness.curtain!.fade();
   harness.curtain!.finish();
 
-  assert.deepEqual(
-    painted.filter(([id]) => id === OCEAN_COVER_ID),
-    [],
-  );
-  assert.deepEqual(
-    (harness.map.layers.get(OCEAN_COVER_ID) as unknown as Record<string, unknown>).paint,
-    { "fill-color": "#faf8f3", "fill-opacity": 1 },
-  );
-
   await exitActiveHarness();
 });
 
-test("a theme change repaints the ocean cover and exit stops watching", async () => {
+test("a theme change refills the masks and exit stops watching", async () => {
   storeMapDetailsShown(false);
   const harness = createHarness();
   const { order } = seedOceanBasemap(harness);
@@ -661,7 +629,7 @@ test("a theme change repaints the ocean cover and exit stops watching", async ()
 
     await repaintWith("#111111");
 
-    assert.deepEqual(painted, [[OCEAN_COVER_ID, "#111111"]]);
+    assert.deepEqual(painted, []);
     assert.deepEqual(order, orderBefore);
     assert.equal(maskFillOpacity(harness.map), 1);
     assert.equal(fadeFillOpacity(harness.map), 1);
@@ -675,7 +643,7 @@ test("a theme change repaints the ocean cover and exit stops watching", async ()
     const orderOn = [...order];
     await repaintWith("#222222");
 
-    assert.deepEqual(painted, [[OCEAN_COVER_ID, "#222222"]]);
+    assert.deepEqual(painted, []);
     assert.deepEqual(order, orderOn);
     assert.equal(maskFillOpacity(harness.map), 1);
     assert.equal(fadeFillOpacity(harness.map), 1);
@@ -689,7 +657,7 @@ test("a theme change repaints the ocean cover and exit stops watching", async ()
     const orderOff = [...order];
     await repaintWith("#333333");
 
-    assert.deepEqual(painted, [[OCEAN_COVER_ID, "#333333"]]);
+    assert.deepEqual(painted, []);
     assert.deepEqual(order, orderOff);
     assert.equal(maskFillOpacity(harness.map), 1);
     assert.equal(fadeFillOpacity(harness.map), 1);
@@ -709,7 +677,7 @@ test("a theme change repaints the ocean cover and exit stops watching", async ()
   }
 });
 
-test("scene entry without basemap water adds no ocean or inland cover", async () => {
+test("scene entry without basemap water adds no inland cover", async () => {
   const harness = createHarness();
   (harness.map as unknown as Record<string, unknown>).getStyle = () => ({
     layers: [
@@ -727,21 +695,18 @@ test("scene entry without basemap water adds no ocean or inland cover", async ()
   harness.geometry.resolve(FEATURE);
   await settle();
 
-  assert.equal(harness.map.getLayer(OCEAN_COVER_ID), undefined);
   assert.equal(harness.map.getLayer(INLAND_WATER_ID), undefined);
-  assert.equal(harness.map.getLayer(COAST_STROKE_ID), undefined);
-  assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
+  assert.ok(harness.map.getLayer(COAST_MASK_ID));
 
   harness.mode.exit();
   await settle();
 
   assert.equal(harness.map.getLayer(MASK_ID), undefined);
   assert.equal(harness.map.getLayer(INLAND_WATER_ID), undefined);
-  assert.equal(harness.map.getLayer(COAST_STROKE_ID), undefined);
   assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
 });
 
-test("the coast stroke shares the border paint and is clipped by the second mask", async () => {
+test("the borders share the outline paint and the second mask is kept through context loss", async () => {
   const harness = createHarness();
   const { order } = seedOceanBasemap(harness);
 
@@ -750,30 +715,13 @@ test("the coast stroke shares the border paint and is clipped by the second mask
   harness.geometry.resolve(FEATURE);
   await settle();
 
-  const stroke = harness.map.layers.get(COAST_STROKE_ID) as unknown as Record<string, unknown>;
-
-  assert.equal(stroke.type, "line");
-  assert.equal(stroke.source, "openmaptiles");
-  assert.equal(stroke["source-layer"], "water");
-  assert.deepEqual(stroke.paint, {
-    "line-color": "#333333",
-    "line-width": outlineWidthRamp(1.5, 1),
-    "line-opacity": 1,
-  });
-  assert.deepEqual(stroke.layout, {
-    "line-join": "round",
-    "line-cap": "round",
-    visibility: "visible",
-  });
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(COAST_MASK_ID));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
   assert.deepEqual([...harness.keptLayers].sort(), [COAST_MASK_ID, FADE_ID, MASK_ID]);
 
   harness.mode.exit();
   await settle();
 
-  assert.equal(harness.map.getLayer(COAST_STROKE_ID), undefined);
   assert.equal(harness.map.getLayer(COAST_MASK_ID), undefined);
   assert.deepEqual([...harness.keptLayers], []);
 });
@@ -1081,6 +1029,8 @@ test("exiting a scene removes the fade and shows details again", async () => {
     _name: string,
     value: string | undefined,
   ) => {
+    if (id.startsWith("soe-border") || id === "soe-area-outline") return;
+
     layouts.push([id, value]);
     const layer = harness.map.layers.get(id) as unknown as { layout?: { visibility?: string } };
     if (layer) {
@@ -1142,6 +1092,8 @@ test("every basemap symbol hides in scenes and follows the toggle", async () => 
     _name: string,
     value: string | undefined,
   ) => {
+    if (id.startsWith("soe-border") || id === "soe-area-outline") return;
+
     layouts.push([id, value]);
     const layer = harness.map.layers.get(id) as unknown as { layout?: { visibility?: string } };
     if (layer) {
@@ -1214,6 +1166,8 @@ test("the fade hides when details are off and shows with them", async () => {
     _name: string,
     value: string | undefined,
   ) => {
+    if (id.startsWith("soe-border") || id === "soe-area-outline") return;
+
     layouts.push([id, value]);
     const layer = harness.map.layers.get(id) as unknown as { layout?: { visibility?: string } };
     if (layer) {
@@ -1266,6 +1220,8 @@ test("an originally hidden symbol shows with the toggle but exit restores it", a
     _name: string,
     value: string | undefined,
   ) => {
+    if (id.startsWith("soe-border") || id === "soe-area-outline") return;
+
     layouts.push([id, value]);
     const layer = harness.map.layers.get(id) as unknown as { layout?: { visibility?: string } };
     if (layer) {
@@ -1357,6 +1313,8 @@ test("scene symbols stay out of the details toggle", async () => {
     _name: string,
     value: string | undefined,
   ) => {
+    if (id.startsWith("soe-border") || id === "soe-area-outline") return;
+
     layouts.push([id, value]);
     const layer = harness.map.layers.get(id) as unknown as { layout?: { visibility?: string } };
     if (layer) {
@@ -1554,7 +1512,7 @@ test("the masks are kept through a context loss until the scene closes", async (
   harness.geometry.resolve(FEATURE);
   await settle();
 
-  assert.deepEqual([...harness.keptLayers].sort(), [FADE_ID, MASK_ID]);
+  assert.deepEqual([...harness.keptLayers].sort(), [COAST_MASK_ID, FADE_ID, MASK_ID]);
 
   harness.mode.exit();
 
@@ -3778,6 +3736,12 @@ test("a units change after the stage keeps each layer's own range", async () => 
   await settle();
   harness.curtain!.cover();
 
+  // Every symbol move also restacks the borders and the coast mask above the scene.
+  const coastGroupMoves = [
+    [COAST_MASK_ID, undefined],
+    [BORDER_LINE_ID, COAST_MASK_ID],
+    [BORDER_DISPUTED_ID, COAST_MASK_ID],
+  ];
   const moved: [string, string | undefined][] = [];
   const originalMove = harness.map.moveLayer.bind(harness.map);
   harness.map.moveLayer = ((id: string, beforeId?: string) => {
@@ -3802,7 +3766,7 @@ test("a units change after the stage keeps each layer's own range", async () => 
   assert.equal(harness.map.getLayer("contours-ft")!.minzoom, 7);
   assert.equal(harness.map.getLayer("contours"), undefined);
   assert.ok(harness.map.getLayer(FADE_ID));
-  assert.deepEqual(moved, [["contours-ft", MASK_ID]]);
+  assert.deepEqual(moved, [["contours-ft", MASK_ID], ...coastGroupMoves]);
 
   moved.length = 0;
   harness.map.layers.set("contours", {
@@ -3816,7 +3780,7 @@ test("a units change after the stage keeps each layer's own range", async () => 
   harness.onUnits!("m", { terrain: "m" }, ["relief", "contours", "rain", "overview"]);
 
   assert.equal(harness.map.getLayer("contours")!.minzoom, 6);
-  assert.deepEqual(moved, [["contours", MASK_ID]]);
+  assert.deepEqual(moved, [["contours", MASK_ID], ...coastGroupMoves]);
 });
 
 /** A harness whose landing and curtain wait for the test, so each phase can be inspected. */
@@ -4018,8 +3982,7 @@ function assertSceneOrder(
   assert.ok(order.indexOf(INLAND_WATER_ID) < order.indexOf(MASK_ID));
   assert.ok(order.indexOf(MASK_ID) < order.indexOf(FADE_ID));
   assert.ok(order.indexOf(FADE_ID) < order.indexOf("soe-area-outline"));
-  assert.ok(order.indexOf(OCEAN_COVER_ID) < order.indexOf(COAST_STROKE_ID));
-  assert.ok(order.indexOf(COAST_STROKE_ID) < order.indexOf(COAST_MASK_ID));
+  assert.ok(order.indexOf(BORDER_LINE_ID) < order.indexOf(COAST_MASK_ID));
   assert.ok(order.indexOf(COAST_MASK_ID) < order.indexOf("soe-area-outline"));
 }
 
@@ -4156,7 +4119,7 @@ function makeIntegrationScene(): Scene {
     id: "test",
     title: "Test scene",
     generator: { name: "soe", version: "0.9.0" },
-    version: "0.9",
+    version: "1.0",
     area: {
       boundary: {
         id: "test",

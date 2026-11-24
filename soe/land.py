@@ -39,7 +39,6 @@ from shapely.affinity import translate
 from shapely.errors import ShapelyError
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, shape
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import split
 
 from . import db
 from .areas import MAX_LONGITUDE_DEG, WORLD_WIDTH_DEG, Area, AreaError, polygonal_parts, unwrap
@@ -58,8 +57,6 @@ GROW_DEG = 0.02
 MIN_PART_DEG2 = 1e-6
 OUTLINE_PRECISION_DEG = 1e-5  # the build rounds outline and border coordinates to this
 BORDER_MATCH_DEG = GROW_DEG / 2  # how close a cut edge must be to a neighbour to count as a border
-SHARED_BORDER_DEG = 10 * OUTLINE_PRECISION_DEG  # slivers between neighbours are far narrower
-RAY_DIRECTION_MIN_DEG = 4 * SHARED_BORDER_DEG  # the coast tail at a border end stays shorter
 EDGE_MATCH_DEG = 1e-9  # a display vertex is copied from the edge it follows, so only float noise
 CLIP_WORKERS_BY_LEVEL = {"country": 1, "state": 4}  # levels whose clips the import stores
 # The limit counts virtual memory, so a runaway GEOS call raises instead of ending the pool.
@@ -75,20 +72,15 @@ FRAME_SNAP_DEG = OUTLINE_PRECISION_DEG
 # Version 6 counts the grown shape and cuts the sea once, so later outlines may differ.
 # Version 7 cuts an area with a maritime extent to its own shape and simplifies borders by level.
 # Version 8 finds shared borders by their distance to neighbours and draws them on display edges.
-CLIP_METHOD_VERSION = 8
+# Version 9 draws the exact land edge, with no sea margin and no ray cuts.
+CLIP_METHOD_VERSION = 9
 SLOW_CLIP_SECS = 30  # clips slower than this print one line, so slow areas stay visible
 
 PLANNING_TOLERANCE_DIVISOR = 200_000  # a 200000th of the larger bbox side, a tenth of a cell
-MIN_DISPLAY_TOLERANCE_DEG = 0.001
-DISPLAY_TOLERANCE_DIVISOR = 2000  # a 2000th of the larger bbox side, so small areas stay sharp
-MAX_DISPLAY_VERTICES = 50_000
+OUTLINE_MAX_VERTICES = 400_000
 STALLED_RATIO = 0.9  # a coarser outline with over this share of the vertices gained too little
-DISPLAY_CORNER_SEGMENTS = 2  # segments per quarter circle where the outline is grown
-DISPLAY_GROWTH_FACTOR = 1.1  # makes up for the polygonal corners of the growth, 1.082 at least
-DISPLAY_SPAN_DIVISOR = 400  # a 400th of the span keeps a centred coast line inside the mask
-DISPLAY_BORDER_RAY_FACTOR = 2  # twice the growth is the shortest seaward ray
-# Stored states reach at most about 950 rays, so a larger count would exhaust the union.
-MAX_BORDER_RAYS = 2000
+# A named area's neighbours are searched this far out, so the exclusion sees every land edge.
+NEIGHBOUR_REACH_DEG = GROW_DEG + 2 * OUTLINE_PRECISION_DEG
 
 # The area's own border lines only serve below the zoom from which the basemap draws that level.
 BORDER_ZOOM_BY_MAX_LEVEL = ((4, 5), (6, 9), (8, 11))
@@ -119,7 +111,7 @@ class LandClip:
     """An area cut to land, with the outline to draw and the lines where it meets other areas."""
 
     geom: BaseGeometry  # land inside the area, in the longitude frame that planning uses
-    display: BaseGeometry  # simplified geom, grown seaward and never onto a neighbour's land
+    display: BaseGeometry  # simplified geom, never onto a neighbour's land
     borders: BaseGeometry  # MultiLineString of display edges that run along land borders
     disputed: BaseGeometry  # MultiLineString of display edges that follow a disputed line
 
@@ -197,19 +189,12 @@ def clip_to_land(
     reach = shapely.union_all(_polygonal_parts(frame.union(margin)))
     parts = _land_inside(store, reach, min_part_deg2)
 
-    tolerance_deg = _display_tolerance(frame.bounds)
-    limit_deg = _conservative_reach_deg(frame.bounds)
-
-    # Recovered land already spends part of the lookup window, so coarsening cannot spend it again.
-    west, south, east, north = frame.bounds
-    part_west, part_south, part_east, part_north = shapely.total_bounds(parts)
-    outward_deg = max(part_east - east, west - part_west, part_north - north, south - part_south)
-    display_limit_deg = limit_deg - outward_deg
-
-    display, exclusion = _display_outline(
-        parts, neighbours, tolerance_deg, keep_in_reach=bool(grow_deg), limit_deg=display_limit_deg
+    display, exclusion_edge = _display_outline(
+        parts,
+        _planning_tolerance(frame.bounds),
+        lambda covered: _without_neighbours(neighbours, covered),
     )
-    display, solid, disputed = _mark_borders(display, exclusion.boundary, parts, disputed_lines)
+    display, solid, disputed = _mark_borders(display, exclusion_edge, parts, disputed_lines)
 
     return LandClip(_planning_land(parts, frame.bounds, held), display, solid, disputed)
 
@@ -229,8 +214,12 @@ def clip_territorial(
     """
     frame = _valid(frame)
     parts = _land_inside(store, frame, min_part_deg2)
-    display = _territorial_display(parts, frame)
-    display, solid, disputed = _mark_borders(display, frame.boundary, parts, disputed_lines)
+    display, frame_edge = _display_outline(
+        parts,
+        _planning_tolerance(frame.bounds),
+        lambda covered: (shapely.intersection(covered, frame), frame.boundary),
+    )
+    display, solid, disputed = _mark_borders(display, frame_edge, parts, disputed_lines)
 
     return LandClip(
         _planning_land(parts, frame.bounds, shapely.GeometryCollection()), display, solid, disputed
@@ -479,29 +468,48 @@ def border_min_zoom(border_level: int | None) -> int | None:
     )
 
 
-def _territorial_display(parts: list[Polygon], frame: BaseGeometry) -> BaseGeometry:
-    """The parts simplified and grown past the tolerance, then cut at the frame edge.
+def _display_outline(
+    parts: list[Polygon],
+    tolerance_deg: float,
+    cut: Callable[[BaseGeometry], tuple[BaseGeometry, BaseGeometry]],
+) -> tuple[BaseGeometry, BaseGeometry]:
+    """The parts simplified to `tolerance_deg`, then cut by `cut`, as one outline.
 
-    The frame holds the sea out to the maritime limit, so the sea margin stops there, and a border
-    keeps the detail of the frame. That detail never coarsens, so the loop stops when a coarser
-    tolerance removes few vertices.
+    `cut` takes the simplified land and returns the land that stays and the edge it was cut along,
+    which the borders are found on. The tolerance doubles while the outline has more than
+    OUTLINE_MAX_VERTICES vertices. It also stops when it is as wide as the area or, beside an
+    edge, when a coarser one removes few vertices, because the rest is the detail of the frame
+    or a neighbour, which must stay.
     """
     west, south, east, north = shapely.total_bounds(parts)
     span_deg = max(east - west, north - south)
-    tolerance_deg = _display_tolerance(frame.bounds)
     previous_vertices = None
     while True:
-        growth_deg = _display_growth(tolerance_deg, span_deg)
-        cut = shapely.intersection(_grown_cover(parts, tolerance_deg, growth_deg), frame)
-        outline = shapely.union_all(_polygonal_parts(cut))
+        land, edge = cut(_simplified_land(parts, tolerance_deg))
+        outline = shapely.union_all(_polygonal_parts(land))
 
         vertices = shapely.get_num_coordinates(outline)
-        stalled = previous_vertices is not None and vertices > previous_vertices * STALLED_RATIO
-        if vertices <= MAX_DISPLAY_VERTICES or tolerance_deg >= span_deg or stalled:
-            return shapely.normalize(outline)
+        # Without an edge the coast alone remains, and a coarser tolerance always thins it.
+        stalled = (
+            not edge.is_empty
+            and previous_vertices is not None
+            and vertices > previous_vertices * STALLED_RATIO
+        )
+        if vertices <= OUTLINE_MAX_VERTICES or tolerance_deg >= span_deg or stalled:
+            return shapely.normalize(outline), edge
 
         previous_vertices = vertices
         tolerance_deg *= 2
+
+
+def _simplified_land(parts: list[Polygon], tolerance_deg: float) -> BaseGeometry:
+    """The parts simplified to `tolerance_deg` and merged, without the ones below its square.
+
+    The largest part stays however small, so an area is never left empty.
+    """
+    kept = [part for index, part in enumerate(parts) if index == 0 or part.area >= tolerance_deg**2]
+
+    return shapely.union_all(_polygonal_parts(shapely.simplify(kept, tolerance_deg)))
 
 
 def _planning_land(
@@ -512,9 +520,7 @@ def _planning_land(
     A country such as Norway has millions of vertices, which makes planning take tens of seconds.
     Simplifying can move an edge onto a neighbour, so the land that `held` covers is taken back.
     """
-    west, south, east, north = bounds
-    tolerance_deg = max(east - west, north - south) / PLANNING_TOLERANCE_DIVISOR
-    simplified = shapely.union_all(shapely.simplify(parts, tolerance_deg, preserve_topology=True))
+    simplified = shapely.union_all(shapely.simplify(parts, _planning_tolerance(bounds)))
     polygons = [
         part
         for part in shapely.get_parts(shapely.difference(simplified, held))
@@ -524,136 +530,30 @@ def _planning_land(
     return shapely.normalize(MultiPolygon(polygons))
 
 
-def _display_tolerance(bounds: tuple[float, float, float, float]) -> float:
+def _planning_tolerance(bounds: tuple[float, float, float, float]) -> float:
     west, south, east, north = bounds
-    return max(
-        MIN_DISPLAY_TOLERANCE_DEG, max(east - west, north - south) / DISPLAY_TOLERANCE_DIVISOR
-    )
+    return max(east - west, north - south) / PLANNING_TOLERANCE_DIVISOR
 
 
-def _display_growth(tolerance_deg: float, span_deg: float) -> float:
-    return max(DISPLAY_GROWTH_FACTOR * tolerance_deg, span_deg / DISPLAY_SPAN_DIVISOR)
-
-
-def _conservative_reach_deg(frame_bounds: tuple[float, float, float, float]) -> float:
-    """The neighbour search and the grown outline share this farthest reach past the frame.
-
-    Recovered land can sit a full margin beyond the frame, so the span includes that margin on
-    both sides before the display growth is added.
-    """
-    west, south, east, north = frame_bounds
-    span_deg = max(east - west, north - south) + 2 * GROW_DEG
-    tolerance_deg = _display_tolerance(frame_bounds)
-
-    return GROW_DEG + _display_growth(tolerance_deg, span_deg) + 2 * OUTLINE_PRECISION_DEG
-
-
-def _display_outline(
-    parts: list[Polygon],
-    neighbours: Sequence[BaseGeometry],
-    tolerance_deg: float,
-    keep_in_reach: bool,
-    limit_deg: float,
+def _without_neighbours(
+    neighbours: Sequence[BaseGeometry], covered: BaseGeometry
 ) -> tuple[BaseGeometry, BaseGeometry]:
-    """The parts simplified and grown past the tolerance, minus every neighbour.
-
-    Simplifying moves the coast by up to the tolerance in either direction, and growing by more
-    than the tolerance puts all land back inside. The sea margin also reaches a 400th of the
-    span, so a centred coast line stays inside at the fit zoom. Parts too small for the
-    tolerance are replaced by their hull, so no islet is lost. The whole neighbour near the
-    grown parts is taken back afterwards, with one rounding step to spare because the build
-    rounds coordinates and could otherwise move an edge onto it. The sea margin is split where
-    land borders reach the coast, and the side touching a neighbour is dropped, so the mask
-    stops at the border. The loop counts only the grown shape because the sea cut barely
-    changes its vertex count, and the cut runs once on the picked tolerance with at most one
-    coarser retry, so long coasts skip a full sea cut per round. A coarser tolerance is tried
-    until the grown shape has at most MAX_DISPLAY_VERTICES vertices, the tolerance is as wide
-    as the area, the growth would pass the neighbours that were looked up (so the cap is soft;
-    only checked when `keep_in_reach`, which named areas set even when none were found, because
-    one could lie just past the lookup), or a coarser tolerance stops removing vertices while
-    neighbours are near, because the rest is a neighbour's detail, which must stay.
-
-    Returns the outline and the neighbour land that it was cut away from.
-    """
-    west, south, east, north = shapely.total_bounds(parts)
-    span_deg = max(east - west, north - south)
+    """The covered land minus the neighbours, and the edge of what was taken away."""
     valid_neighbours = [part if part.is_valid else shapely.make_valid(part) for part in neighbours]
-    land_union = shapely.union_all(parts)
-    neighbour_land = _neighbour_land(valid_neighbours)
-    border_lines = _shared_border_lines(land_union, neighbour_land)
-    coast_lines = _coast_lines(land_union, neighbour_land)
-    previous_vertices = None
-    max_growth_deg = limit_deg
-    while True:
-        growth_deg = _display_growth(tolerance_deg, span_deg)
-        covered = _grown_cover(parts, tolerance_deg, growth_deg)
-
-        vertices = shapely.get_num_coordinates(covered)
-        # A stall means only neighbour detail is left, so it counts only near a neighbour.
-        stalled = (
-            _has_nearby_neighbour(valid_neighbours, covered)
-            and previous_vertices is not None
-            and vertices > previous_vertices * STALLED_RATIO
-        )
-        too_wide = keep_in_reach and _display_growth(tolerance_deg * 2, span_deg) > max_growth_deg
-        if vertices <= MAX_DISPLAY_VERTICES or tolerance_deg >= span_deg or stalled or too_wide:
-            break
-
-        previous_vertices = vertices
-        tolerance_deg *= 2
-
     exclusion = _display_exclusion(valid_neighbours, covered)
-    outline = _cut_sea_at_borders(
-        covered, land_union, border_lines, coast_lines, growth_deg, exclusion
-    )
-    if (
-        shapely.get_num_coordinates(outline) <= MAX_DISPLAY_VERTICES
-        or tolerance_deg >= span_deg
-        or stalled
-        or too_wide
-    ):
-        return outline, exclusion
 
-    tolerance_deg *= 2
-    growth_deg = _display_growth(tolerance_deg, span_deg)
-    covered = _grown_cover(parts, tolerance_deg, growth_deg)
-    exclusion = _display_exclusion(valid_neighbours, covered)
-    outline = _cut_sea_at_borders(
-        covered, land_union, border_lines, coast_lines, growth_deg, exclusion
-    )
-    return outline, exclusion
+    if exclusion.is_empty:
+        return covered, shapely.GeometryCollection()
 
-
-def _grown_cover(parts: list[Polygon], tolerance_deg: float, growth_deg: float) -> BaseGeometry:
-    """The parts simplified to `tolerance_deg`, grown seaward and merged into one shape."""
-    shapes = [part if part.area >= tolerance_deg**2 else part.convex_hull for part in parts]
-    simplified = shapely.simplify(shapes, tolerance_deg)
-    collapsed = shapely.is_empty(simplified)
-    simplified[collapsed] = shapely.envelope(np.array(shapes, dtype=object)[collapsed])
-    grown = shapely.buffer(
-        shapely.make_valid(simplified), growth_deg, quad_segs=DISPLAY_CORNER_SEGMENTS
-    )
-
-    return shapely.union_all(grown)
-
-
-def _has_nearby_neighbour(neighbours: Sequence[BaseGeometry], covered: BaseGeometry) -> bool:
-    """Whether any neighbour lies within the rounding guard of the grown cover."""
-    if not neighbours or covered.is_empty:
-        return False
-
-    # The full exclusion is rebuilt once later, so the loop only checks the distance.
-    return any(
-        shapely.dwithin(covered, neighbour, 2 * OUTLINE_PRECISION_DEG) for neighbour in neighbours
-    )
+    return shapely.difference(covered, exclusion), exclusion.boundary
 
 
 def _display_exclusion(neighbours: Sequence[BaseGeometry], covered: BaseGeometry) -> BaseGeometry:
-    """The neighbour land inside the grown parts, grown by one rounding step.
+    """The neighbour land near the covered land, grown by one rounding step.
 
-    The whole neighbour inside the parts is removed, not only the growth margin, because the
-    display tolerance can be larger than the margin. Only the neighbours near the grown parts
-    are read, so far-away detail never enters the outline.
+    The whole neighbour is removed, not only its overlap, because the simplified land can pass
+    a neighbour's edge by up to the tolerance. Only the neighbours near the covered land are
+    read, so far-away detail never enters the outline.
     """
     if not neighbours:
         return shapely.GeometryCollection()
@@ -675,185 +575,6 @@ def _display_exclusion(neighbours: Sequence[BaseGeometry], covered: BaseGeometry
     relevant = shapely.intersection(shapely.make_valid(nearby), valid_reach)
 
     return relevant.buffer(OUTLINE_PRECISION_DEG, join_style="mitre")
-
-
-def _cut_sea_at_borders(
-    covered: BaseGeometry,
-    land_union: BaseGeometry,
-    border_lines: BaseGeometry,
-    coast_lines: BaseGeometry,
-    growth_deg: float,
-    exclusion: BaseGeometry,
-) -> BaseGeometry:
-    """The grown parts without a neighbour and without the sea past a land border.
-
-    The sea margin is split with straight extensions of the borders. A piece stays when it runs
-    along the area's coast for longer than along the neighbours, so the mask stops where the
-    border reaches the coast, and a neighbour's edge that enters the margin cannot cost the
-    whole margin.
-    """
-    base = shapely.difference(covered, exclusion)
-    # Without a coast no sea margin remains to trim, as for a landlocked area.
-    if border_lines.is_empty or exclusion.is_empty or coast_lines.is_empty:
-        return shapely.normalize(base)
-
-    try:
-        sea = shapely.difference(covered, land_union)
-        if sea.is_empty:
-            return shapely.normalize(base)
-
-        # Merging turns each border into whole lines, so only the real ends grow rays.
-        rays = _seaward_border_rays(shapely.line_merge(border_lines), growth_deg, covered)
-        if not rays or len(rays) > MAX_BORDER_RAYS:
-            return shapely.normalize(base)
-
-        divided = split(sea, shapely.union_all(rays))
-        exclusion_edge = exclusion.boundary
-        kept = [
-            part
-            for part in _polygonal_parts(divided)
-            if _runs_along_coast(part, coast_lines, exclusion_edge)
-        ]
-    except ShapelyError:
-        # Splitting is only a visual trim, so an unexpected split keeps the grown shape.
-        return shapely.normalize(base)
-
-    if not kept:
-        return shapely.normalize(shapely.difference(land_union, exclusion))
-
-    kept_sea = shapely.union_all(kept)
-    return shapely.normalize(
-        shapely.difference(shapely.union_all([land_union, kept_sea]), exclusion)
-    )
-
-
-def _runs_along_coast(
-    sea_piece: Polygon, coast_lines: BaseGeometry, exclusion_edge: BaseGeometry
-) -> bool:
-    """Whether the piece runs along the coast for longer than along the neighbours.
-
-    A piece that only touches the coast at a border end is rounding, so it needs a real contact.
-    """
-    coast_deg = shapely.intersection(sea_piece, coast_lines).length
-    neighbour_deg = shapely.intersection(sea_piece, exclusion_edge).length
-
-    return coast_deg > OUTLINE_PRECISION_DEG and coast_deg > neighbour_deg
-
-
-def _neighbour_land(neighbours: Sequence[BaseGeometry]) -> BaseGeometry:
-    """The neighbours united, or nothing when there are none or they will not unite."""
-    if not neighbours:
-        return shapely.GeometryCollection()
-
-    try:
-        united = shapely.union_all(neighbours)
-    except ShapelyError:
-        # Neighbours that cannot be united leave the sea margin as it is.
-        return shapely.GeometryCollection()
-
-    shapely.prepare(united)
-    return united
-
-
-def _shared_border_lines(land_union: BaseGeometry, neighbour_land: BaseGeometry) -> BaseGeometry:
-    """The land boundary along the neighbours, which the sea margin must stop at.
-
-    Boundaries that weave around each other cut their exact intersection into thousands of
-    slivers, so the border is every boundary segment within the match distance of a neighbour.
-    A segment counts only when both of its ends and its middle are near, so a short coast
-    segment at a border end stays coast and the rays start at the coast.
-    """
-    return _edge_lines(
-        land_union.boundary, lambda starts, ends: _near_neighbours(neighbour_land, starts, ends)
-    )
-
-
-def _coast_lines(land_union: BaseGeometry, neighbour_land: BaseGeometry) -> BaseGeometry:
-    """The land boundary away from the neighbours, where the sea margin may stay."""
-    return _edge_lines(
-        land_union.boundary, lambda starts, ends: ~_near_neighbours(neighbour_land, starts, ends)
-    )
-
-
-def _near_neighbours(
-    neighbour_land: BaseGeometry, starts: np.ndarray, ends: np.ndarray
-) -> np.ndarray:
-    """Whether each segment has both ends and its middle near a neighbour."""
-    points = (starts, (starts + ends) / 2, ends)
-    near = [
-        shapely.dwithin(neighbour_land, shapely.points(point), SHARED_BORDER_DEG)
-        for point in points
-    ]
-
-    return np.logical_and.reduce(near)
-
-
-def _seaward_border_rays(
-    border_lines: BaseGeometry, growth_deg: float, covered: BaseGeometry
-) -> list[LineString]:
-    """Extend the ends of shared land edges straight past the sea margin.
-
-    Both ends are extended because an inland end stays over land and never splits the sea,
-    while a coastal end reaches the water and divides it.
-    """
-    minimum_ray_deg = DISPLAY_BORDER_RAY_FACTOR * growth_deg
-    west, south, east, north = covered.bounds
-    rays: list[LineString] = []
-    for line in shapely.get_parts(border_lines):
-        coords = list(line.coords)
-        # A closed border has no ends, and its rays would cross every other ray.
-        if len(coords) < 2 or line.is_ring:
-            continue
-
-        for end_first in (coords, coords[::-1]):
-            first = end_first[0]
-            second = _direction_anchor(end_first)
-            delta_x = first[0] - second[0]
-            delta_y = first[1] - second[1]
-            length_deg = math.hypot(delta_x, delta_y)
-            if length_deg == 0:
-                continue
-
-            unit_x = delta_x / length_deg
-            unit_y = delta_y / length_deg
-            if unit_x > 0:
-                exit_x_deg = (east - first[0]) / unit_x
-            elif unit_x < 0:
-                exit_x_deg = (west - first[0]) / unit_x
-            else:
-                exit_x_deg = math.inf
-            if unit_y > 0:
-                exit_y_deg = (north - first[1]) / unit_y
-            elif unit_y < 0:
-                exit_y_deg = (south - first[1]) / unit_y
-            else:
-                exit_y_deg = math.inf
-            exit_deg = min(exit_x_deg, exit_y_deg)
-            # A shallow angle stays inside the margin for a long run, so the ray leaves its bounds.
-            if not math.isfinite(exit_deg) or exit_deg < 0:
-                ray_length_deg = minimum_ray_deg
-            else:
-                ray_length_deg = max(minimum_ray_deg, exit_deg + 2 * OUTLINE_PRECISION_DEG)
-
-            # Continuing straight past the end keeps the mask edge aligned with the border.
-            far = (first[0] + unit_x * ray_length_deg, first[1] + unit_y * ray_length_deg)
-            rays.append(LineString([first, far]))
-
-    return rays
-
-
-def _direction_anchor(coords: list[tuple[float, ...]]) -> tuple[float, ...]:
-    """The first vertex far enough from the start of `coords` to give a border's direction.
-
-    A border end can pick up a tiny coast segment, which points along the coast, so the
-    direction ignores vertices closer than the tail a coast segment can add.
-    """
-    start = coords[0]
-    for point in coords[1:]:
-        if math.dist(start, point) >= RAY_DIRECTION_MIN_DEG:
-            return point
-
-    return coords[-1]
 
 
 def clip_area_to_land(db_path: Path | str, store: Path | str, area: Area) -> Area:
@@ -937,10 +658,8 @@ def _neighbours(db_path: Path | str, area: Area, frame: BaseGeometry) -> list[Ne
     if not _follows_coast(area):
         return []
 
-    # The display outline grows past the frame by its sea margin and must not cover these.
-    reach_deg = _conservative_reach_deg(frame.bounds)
     neighbours = []
-    for window, shift_deg in _stored_windows(frame.bounds, reach_deg):
+    for window, shift_deg in _stored_windows(frame.bounds, NEIGHBOUR_REACH_DEG):
         found = db.neighbour_digests(db_path, area.boundary, window)
         neighbours += [Neighbour(boundary_id, digest, shift_deg) for boundary_id, digest in found]
 

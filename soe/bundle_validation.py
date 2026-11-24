@@ -40,7 +40,7 @@ OVERTURE_CC_LICENCE = "CC BY 4.0"
 FRACTION_TOLERANCE = 1e-12  # summation order may nudge an exact share slightly above one
 
 
-def validate(doc: JsonObject, expected_version: str = "0.9") -> list[str]:
+def validate(doc: JsonObject, expected_version: str = "1.0") -> list[str]:
     """Return a list of problems (empty when the bundle is fine)."""
     if not isinstance(doc, dict):
         return ["scene must be an object"]

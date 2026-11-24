@@ -80,7 +80,7 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
     reference_values: [{ id: "sea_level", value: 0 }],
   };
   const scene = {
-    version: "0.9",
+    version: "1.0",
     area: { geometry_href: "area.geojson" },
     data: { href: "data.zarr" },
     credits: {
@@ -112,7 +112,7 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
 
   const loaded = await loadScene("/scenes/example/scene.json");
 
-  assert.equal(loaded.version, "0.9");
+  assert.equal(loaded.version, "1.0");
   assert.equal(loaded.area.geometry_href, "https://example.test/scenes/example/area.geojson");
   assert.equal(loaded.data.href, "https://example.test/scenes/example/data.zarr");
   assert.equal(loaded.layers[0].tiles?.url, "https://example.test/terrain/v1/{z}/{x}/{y}.webp");

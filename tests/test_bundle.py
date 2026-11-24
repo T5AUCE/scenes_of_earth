@@ -114,7 +114,7 @@ def test_scene_json_states_the_requested_period(tmp_path):
     doc, store = build_nairobi(tmp_path, ("2015-01", "2016-02"))
     rain = doc["layers"][1]
 
-    assert doc["version"] == "0.9"
+    assert doc["version"] == "1.0"
     assert doc["period"] == {"start": "2015-01-01", "end": "2016-03-01", "step": "P1M"}
     assert rain["time"]["method"] == "sum"
     assert store["chirps_monthly/precip"].attrs["cell_methods"] == "time: sum"
@@ -714,7 +714,7 @@ def test_contract_rejects_wrong_versions_and_missing_terms(tmp_path):
     old_contract = copy.deepcopy(doc)
     old_contract["version"] = "0.6"
 
-    assert validate(old_contract) == ["version must be 0.9"]
+    assert validate(old_contract) == ["version must be 1.0"]
 
     old_generator = copy.deepcopy(doc)
     old_generator["generator"]["version"] = "0.8.1"
@@ -1119,7 +1119,7 @@ def test_bundle_rejects_version_0_8(tmp_path):
     doc, _ = build_nairobi(tmp_path, ("2015-01", "2015-01"))
     doc["version"] = "0.8"
 
-    assert validate(doc) == ["version must be 0.9"]
+    assert validate(doc) == ["version must be 1.0"]
 
 
 def test_drawn_shape_cut_to_land_has_no_border_runs_and_no_borders_file(tmp_path):

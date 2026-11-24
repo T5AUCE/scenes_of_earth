@@ -33,18 +33,7 @@ import {
   bordersMounted,
   removeBorders,
 } from "./layers/borders";
-import {
-  addCoastStroke,
-  addInlandWater,
-  addOceanCover,
-  COAST_STROKE_ID,
-  INLAND_WATER_ID,
-  OCEAN_COVER_ID,
-  refreshOceanCover,
-  removeCoastStroke,
-  removeInlandWater,
-  removeOceanCover,
-} from "./layers/geology-water";
+import { addInlandWater, INLAND_WATER_ID, removeInlandWater } from "./layers/geology-water";
 import { basemapPreloadSource } from "./layers/scene-preload";
 import { pinGpuTerrainBase, setTerrainBaseZoom } from "./layers/terrain";
 import { closeScenePreload, currentScenePreload, openScenePreload } from "./layers/tile-prefetch";
@@ -122,8 +111,7 @@ interface MaskLayers {
   mask: ReturnType<typeof createMaskLayers>[number];
   fade: ReturnType<typeof createMaskLayers>[number];
   rings: number[][][];
-  /** The border runs as lines, or null when the bundle omits them for a plain cut. */
-  borderLines: BorderLines | null;
+  borderLines: BorderLines;
   release(): void;
 }
 
@@ -383,11 +371,11 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
       syncFadeVisible(map, shown);
     });
 
-    // The sea cover follows the page theme while the scene is open, in dark mode too.
+    // The masks follow the page theme while the scene is open, in dark mode too.
     let masks: MaskLayers | null = null;
     let coastMask: CoastMask | null = null;
     const failMask = (error: Error) => failEntry(new Error(`Area mask: ${error.message}`));
-    const stopOceanTheme = watchOceanTheme(
+    const stopPageTheme = watchPageTheme(
       map,
       () => masks,
       () => coastMask,
@@ -435,7 +423,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
         stopDocking();
         stopGesture();
         stopDetails();
-        stopOceanTheme();
+        stopPageTheme();
         stopEntryContextLoss();
 
         masks?.release();
@@ -448,8 +436,6 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
         removeLayerAndSource(map, MASK_ID);
         removeLayerAndSource(map, COAST_MASK_ID);
         removeBorders(map);
-        removeCoastStroke(map);
-        removeOceanCover(map);
         removeInlandWater(map);
         restoreBasemapFilters(map, savedBasemapFilters);
         savedBasemapFilters = null;
@@ -634,24 +620,17 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
         if (map.getLayer(symbol)) map.moveLayer(symbol, FADE_ID);
       }
 
-      // The sea cover sits above every scene layer, so the coast stays exact at any zoom.
-      addOceanCover(map, undefined, pageBackground());
-      // The stroke sits above the cover and shares the border paint, so the coast reads as border.
       const currentOutline = mounted.store.getSnapshot().display.outline;
-      const hasCoast = addCoastStroke(map, undefined, currentOutline);
       // The second mask shares the outside target, so it clips without a second allocation.
       try {
         // The borders sit under the coast mask, so only their half inside the area shows.
-        // A missing property keeps the outline for plain cuts.
-        // An empty list still hides it because the coast stroke outlines an island.
-        const lines = masks?.borderLines ?? null;
-        if (hasCoast && lines !== null) {
-          addBorders(map, lines, currentOutline, OUTLINE_ID);
+        if (masks) {
+          addBorders(map, masks.borderLines, currentOutline, OUTLINE_ID);
           // The borders replace the centred outline above the mask.
           map.setLayoutProperty(OUTLINE_ID, "visibility", "none");
         }
 
-        if (hasCoast && masks && !map.getLayer(COAST_MASK_ID)) {
+        if (masks && !map.getLayer(COAST_MASK_ID)) {
           const [coast] = createMaskLayers(
             { rings: masks.rings, color: pageBackground(), opacity: 1, onFail: failMask },
             [COAST_MASK_ID],
@@ -1181,14 +1160,12 @@ export function placeSceneSymbols(map: MapLibreMap, sceneLayerIds: readonly stri
   // The inland cover stays below the mask, so the world outside the area stays hidden.
   if (inland && map.getLayer(MASK_ID)) map.moveLayer(inland, MASK_ID);
 
-  // The coast group stacks ocean, stroke, borders, second mask, and outline from bottom to top.
-  const hasOcean = Boolean(map.getLayer(OCEAN_COVER_ID));
-  const hasStroke = Boolean(map.getLayer(COAST_STROKE_ID));
+  // The coast group stacks borders, second mask, and outline from bottom to top.
   const hasCoastMask = Boolean(map.getLayer(COAST_MASK_ID));
   const hasBorders = bordersMounted(map);
   const hasOutline = Boolean(map.getLayer(OUTLINE_ID));
 
-  if (hasStroke || hasCoastMask || hasBorders) {
+  if (hasCoastMask || hasBorders) {
     // The outline stays on top, so the border it draws is never hidden by the covers.
     if (hasOutline) map.moveLayer(OUTLINE_ID, undefined);
     if (hasCoastMask) map.moveLayer(COAST_MASK_ID, hasOutline ? OUTLINE_ID : undefined);
@@ -1199,15 +1176,8 @@ export function placeSceneSymbols(map: MapLibreMap, sceneLayerIds: readonly stri
       map.moveLayer(BORDER_LINE_ID, belowBorders);
       map.moveLayer(BORDER_DISPUTED_ID, belowBorders);
     }
-
-    // The stroke sits directly below the borders, the coast mask, or the outline.
-    if (hasStroke) map.moveLayer(COAST_STROKE_ID, hasBorders ? BORDER_LINE_ID : belowBorders);
-
-    // The ocean cover stays directly below the stroke, so the coast reads as one line.
-    if (hasOcean && hasStroke) map.moveLayer(OCEAN_COVER_ID, COAST_STROKE_ID);
   } else if (hasOutline) {
-    // Without a coast the outline stays below the sea cover, so it never shows over the sea.
-    map.moveLayer(OUTLINE_ID, hasOcean ? OCEAN_COVER_ID : undefined);
+    map.moveLayer(OUTLINE_ID, undefined);
   }
 }
 
@@ -1269,13 +1239,13 @@ function outlines(geometry: AreaFeature["geometry"]) {
 }
 
 /**
- * Repaint the sea cover and the outside mask when the page theme changes, because map paint
- * keeps the colour it was given while the style sheet variable follows the theme. A class
+ * Repaint the outside masks when the page theme changes, because map paint keeps the colour it
+ * was given while the style sheet variable follows the theme. A class
  * toggle moves the attributes and the operating system setting moves the media query, so both
  * are watched. The mask keeps its opacity, visibility and order because only its colour fills
  * again.
  */
-function watchOceanTheme(
+function watchPageTheme(
   map: MapLibreMap,
   getMasks: () => MaskLayers | null,
   getCoastMask: () => CoastMask | null,
@@ -1284,8 +1254,6 @@ function watchOceanTheme(
     const stops: (() => void)[] = [];
     const refresh = () => {
       const color = pageBackground();
-      refreshOceanCover(map, color);
-
       const currentMasks = getMasks();
       currentMasks?.mask.setColor?.(color);
       currentMasks?.fade.setColor?.(color);
@@ -1308,7 +1276,7 @@ function watchOceanTheme(
       for (const stop of stops) stop();
     };
   } catch {
-    // Without a browser the sea cover and the mask keep the colour they were given.
+    // Without a browser the masks keep the colour they were given.
     return () => {};
   }
 }

@@ -27,18 +27,13 @@ export interface MaskOptions {
 
 type Point = [number, number];
 
-/** A run of vertices that a triangle fan draws, starting at its centre. */
-interface Fan {
-  first: number;
-  count: number;
-}
-
 /** The vertices of every fan, in world units relative to the area's centre. */
 export interface MaskGeometry {
   /** The area's centre in world units, where the whole world is 1 wide. */
   origin: Point;
   vertices: Float32Array;
-  outlines: Fan[];
+  /** The vertex numbers of every fan, each fan starting at its centre and ending in a restart. */
+  indices: Uint32Array;
   /** The first of the four corners of a quad that covers the clip space. */
   quadFirst: number;
 }
@@ -60,6 +55,7 @@ interface MaskGpu {
   compositeOpacity: WebGLUniformLocation | null;
   vertexArray: WebGLVertexArrayObject;
   vertices: WebGLBuffer;
+  indices: WebGLBuffer;
   maxTextureSize: number;
   target: Target | null;
   scale: number;
@@ -70,6 +66,8 @@ const WORLD_COPIES = [-1, 0, 1];
 // Web Mercator tiles end at this latitude, so rings reaching a pole stay finite.
 const MAX_LATITUDE_DEG = 85.051129;
 
+// A 32-bit index of all ones ends the fan before it, so one draw call covers every ring.
+const RESTART_INDEX = 0xffffffff;
 const FLOATS_PER_VERTEX = 2;
 const CLIP_QUAD = [-1, -1, 1, -1, -1, 1, 1, 1];
 const QUAD_VERTICES = CLIP_QUAD.length / FLOATS_PER_VERTEX;
@@ -129,7 +127,7 @@ void main() {
 
 /**
  * Cover everything outside the rings with the page background, without tiles. The rings are
- * filled into an offscreen stencil before the map draws, by flipping one bit per fan so that
+ * filled into an offscreen stencil before the map draws, by flipping one bit per fan, all in one draw per world copy, so that
  * nesting decides what is outside, and the result is composited once at each layer's opacity.
  * One layer per id is returned, and all of them share one target, so the fill is drawn once
  * per frame and only when the camera moved. At 2x that target costs about 20 bytes per canvas
@@ -157,12 +155,18 @@ export function buildMaskGeometry(rings: number[][][]): MaskGeometry {
   const outlines = rings.map((ring) => ring.map(worldPoint));
   const origin = centreOf(outlines.flat());
   const vertices: number[] = [];
+  const indices: number[] = [];
 
-  const fans = outlines.map((outline) => addFan(vertices, origin, outline));
+  for (const outline of outlines) addFan(vertices, indices, origin, outline);
   const quadFirst = vertices.length / FLOATS_PER_VERTEX;
   vertices.push(...CLIP_QUAD);
 
-  return { origin, vertices: Float32Array.from(vertices), outlines: fans, quadFirst };
+  return {
+    origin,
+    vertices: Float32Array.from(vertices),
+    indices: Uint32Array.from(indices),
+    quadFirst,
+  };
 }
 
 function worldPoint([longitude, latitude]: number[]): Point {
@@ -185,16 +189,18 @@ function centreOf(points: Point[]): Point {
 }
 
 /**
- * Append a fan from the origin over a closed ring. Positions are stored relative to the origin
+ * Append a fan from the origin over a closed ring, with its vertex numbers. Positions are stored relative to the origin
  * because a single-precision world position would be off by pixels at high zoom.
  */
-function addFan(vertices: number[], origin: Point, points: Point[]): Fan {
+function addFan(vertices: number[], indices: number[], origin: Point, points: Point[]): void {
   const first = vertices.length / FLOATS_PER_VERTEX;
   vertices.push(0, 0);
 
   for (const [x, y] of points) vertices.push(x - origin[0], y - origin[1]);
 
-  return { first, count: vertices.length / FLOATS_PER_VERTEX - first };
+  const end = vertices.length / FLOATS_PER_VERTEX;
+  for (let vertex = first; vertex < end; vertex++) indices.push(vertex);
+  indices.push(RESTART_INDEX);
 }
 
 class MaskLayer implements CustomLayerInterface {
@@ -339,9 +345,11 @@ export class MaskFill {
     const programs: WebGLProgram[] = [];
     const vertexArray = gl.createVertexArray();
     const vertices = gl.createBuffer();
+    const indices = gl.createBuffer();
 
     try {
-      if (!vertexArray || !vertices) throw new Error("Cannot allocate geometry for the mask");
+      if (!vertexArray || !vertices || !indices)
+        throw new Error("Cannot allocate geometry for the mask");
 
       const fillProgram = linkProgram(gl, FILL_VERTEX, FILL_FRAGMENT);
       programs.push(fillProgram);
@@ -354,6 +362,8 @@ export class MaskFill {
       gl.bufferData(gl.ARRAY_BUFFER, this.geometry.vertices, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(POSITION_LOCATION);
       gl.vertexAttribPointer(POSITION_LOCATION, FLOATS_PER_VERTEX, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.geometry.indices, gl.STATIC_DRAW);
       gl.bindVertexArray(null);
 
       return {
@@ -365,12 +375,13 @@ export class MaskFill {
         compositeOpacity: gl.getUniformLocation(compositeProgram, "uOpacity"),
         vertexArray,
         vertices,
+        indices,
         maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
         target: null,
         scale: SUPERSAMPLE,
       };
     } catch (error) {
-      deleteResources(gl, { programs, buffers: [vertices], vertexArrays: [vertexArray] });
+      deleteResources(gl, { programs, buffers: [vertices, indices], vertexArrays: [vertexArray] });
       throw error;
     }
   }
@@ -463,7 +474,7 @@ export class MaskFill {
   }
 
   private flipStencil(gl: WebGL2RenderingContext, gpu: MaskGpu, mainMatrix: ArrayLike<number>) {
-    const { origin, outlines } = this.geometry;
+    const { origin, indices } = this.geometry;
     gl.colorMask(false, false, false, false);
     gl.stencilFunc(gl.ALWAYS, 0, ODD_BIT);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
@@ -472,8 +483,7 @@ export class MaskFill {
     for (const worldOffset of WORLD_COPIES) {
       const matrix = localMatrix(mainMatrix, { origin, extent: EXTENT }, worldOffset);
       gl.uniformMatrix4fv(gpu.fillMatrix, false, matrix);
-
-      for (const { first, count } of outlines) gl.drawArrays(gl.TRIANGLE_FAN, first, count);
+      gl.drawElements(gl.TRIANGLE_FAN, indices.length, gl.UNSIGNED_INT, 0);
     }
   }
 
@@ -504,7 +514,7 @@ export class MaskFill {
     this.releaseTarget(gl, gpu);
     deleteResources(gl, {
       programs: [gpu.fillProgram, gpu.compositeProgram],
-      buffers: [gpu.vertices],
+      buffers: [gpu.vertices, gpu.indices],
       vertexArrays: [gpu.vertexArray],
     });
   }

@@ -206,7 +206,7 @@ def test_post_poll_and_serve(env):
     assert [layer["id"] for layer in scene["layers"]] == ["terrain", "chirps_monthly"]
 
     terrain = scene["layers"][0]
-    assert scene["version"] == "0.9" and terrain["arrays"] == {} and terrain["stats"]["p98"] > 0
+    assert scene["version"] == "1.0" and terrain["arrays"] == {} and terrain["stats"]["p98"] > 0
     assert terrain["tiles"]["source"]["attribution"] in scene["credits"]["lines"]
     assert scene["credits"]["terms_passthrough"]
     assert scene["generator"]["version"] == "0.9.1"
@@ -488,7 +488,7 @@ def test_overture_boundary_scene_carries_local_names_and_border_zoom(
 
     assert done["status"] == "done"
     assert validate(scene) == []
-    assert scene["version"] == "0.9"
+    assert scene["version"] == "1.0"
     assert scene["area"]["border_level"] == 4
     assert scene["area"]["border_min_zoom"] == 5
     assert scene["area"]["boundary"]["name_local"] == "Test Local"

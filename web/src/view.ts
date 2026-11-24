@@ -35,7 +35,6 @@ import { makeHtmlElement } from "./html";
 import { BLEND, blendPair } from "./layers/allocate";
 import { BLEND_TITLE, type BlendView, createBlendView } from "./layers/blend";
 import { applyBorders, bordersMounted } from "./layers/borders";
-import { applyCoastStroke, COAST_STROKE_ID } from "./layers/geology-water";
 import { LAYER_KINDS } from "./layers/registry";
 import { firstSymbolId, removeLayerAndSource, showScaleBar } from "./map";
 import { shiftLongitudes, worldShift } from "./render/mercator";
@@ -448,9 +447,8 @@ export function applyOutline(map: MapLibreMap, outline: OutlineState) {
   map.setPaintProperty(OUTLINE_ID, "line-color", outlineCss(outline.color));
   map.setPaintProperty(OUTLINE_ID, "line-width", outlineWidthRamp(outline.widthPx, 1));
 
-  // The borders and the coast share the border paint, so linked or stored edits repaint them here.
+  // The borders share the border paint, so linked or stored edits repaint them here.
   if (hasBorders) applyBorders(map, outline);
-  if (map.getLayer(COAST_STROKE_ID)) applyCoastStroke(map, outline);
 }
 
 function outlineChanged(next: OutlineState, previous: OutlineState): boolean {

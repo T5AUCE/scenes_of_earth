@@ -50,23 +50,22 @@ export interface BorderLines {
 }
 
 /**
- * Cut the area's rings into lines for the border runs, moved by the same longitude shift as
- * the mask rings. A missing property means a plain cut, so the result is null and the viewer
- * keeps the area outline. An empty list means an island without land borders, so the result
- * holds no features while the coast stroke still outlines the shore. Runs of one kind that
- * meet at a ring's closing vertex become one line, so the round join covers the ring start.
+ * Cut the area's rings into lines, moved by the same longitude shift as the mask rings. The
+ * border runs become solid or disputed lines, and every ring stretch outside a run becomes a
+ * solid line, so the coast and the borders share one source. A bundle without runs, such as a
+ * plain cut, draws each ring as one solid line. Lines of one kind that meet at a ring's closing
+ * vertex become one line, so the round join covers the ring start.
  */
-export function borderLines(feature: AreaFeature, shift: number): BorderLines | null {
+export function borderLines(feature: AreaFeature, shift: number): BorderLines {
   const runs = feature.properties?.border_runs as BorderRun[] | undefined;
-  if (!Array.isArray(runs)) return null;
 
   // The bundle counts rings polygon by polygon, each exterior followed by its holes.
   const coordinates = feature.geometry.coordinates as number[][][] | number[][][][];
   const rings = polygonParts(feature.geometry.type, coordinates).flat();
 
-  const slices = sliceRuns(runs, rings);
+  const slices = sliceRuns(Array.isArray(runs) ? runs : [], rings);
 
-  const joined = joinClosingRuns(slices, rings);
+  const joined = joinClosingRuns([...slices, ...coastStretches(slices, rings)], rings);
 
   const features: BorderLines["features"] = joined.map((slice) => ({
     type: "Feature",
@@ -89,6 +88,39 @@ function sliceRuns(runs: BorderRun[], rings: Ring[]): SlicedRun[] {
   }
 
   return slices;
+}
+
+/** Slice the ring stretches that no run covers into solid lines, which are the coast. */
+function coastStretches(slices: SlicedRun[], rings: Ring[]): SlicedRun[] {
+  const stretches: SlicedRun[] = [];
+
+  for (const [ring, vertices] of rings.entries()) {
+    const ringRuns = slices
+      .filter((slice) => slice.ring === ring)
+      .sort((a, b) => a.first - b.first);
+
+    let uncoveredFrom = 0;
+    for (const run of ringRuns) {
+      addStretch(stretches, ring, vertices, uncoveredFrom, run.first);
+      uncoveredFrom = Math.max(uncoveredFrom, run.last);
+    }
+
+    addStretch(stretches, ring, vertices, uncoveredFrom, vertices.length - 1);
+  }
+
+  return stretches;
+}
+
+function addStretch(
+  stretches: SlicedRun[],
+  ring: number,
+  vertices: Ring,
+  first: number,
+  last: number,
+): void {
+  if (last <= first) return;
+
+  stretches.push({ ring, first, last, disputed: 0, vertices: vertices.slice(first, last + 1) });
 }
 
 /**

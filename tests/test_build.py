@@ -22,7 +22,6 @@ from soe.areas import Area, AreaError
 from soe.build import SourceChanged, build_scene
 from soe.bundle import JsonObject, validate
 from soe.land import (
-    MIN_DISPLAY_TOLERANCE_DEG,
     OUTLINE_PRECISION_DEG,
     clip_area_to_land,
     clip_territorial,
@@ -2002,7 +2001,7 @@ def test_outline_drops_parts_smaller_than_the_finest_cell(tmp_path):
     finest_cell = RAIN.resolution_deg
     islet = box(37.45, -1.45, 37.46, -1.44)
 
-    assert MIN_DISPLAY_TOLERANCE_DEG**2 <= islet.area < finest_cell**2
+    assert islet.area < finest_cell**2
 
     _, scene_dir = build_cut_nairobi(tmp_path, ISLAND, islet, datasets=(RAIN,))
 

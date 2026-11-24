@@ -71,7 +71,7 @@ test("the area is cut out of every world copy", () => {
 test("vertices stay near the area so single precision holds at high zoom", () => {
   const geometry = buildMaskGeometry([square(100.001, 20.001, 0.002)]);
 
-  const { first, count } = geometry.outlines[0];
+  const [{ first, count }] = fansOf(geometry);
   const outline = geometry.vertices.slice(first * 2, (first + count) * 2);
 
   assert.ok(outline.every((value) => Math.abs(value) < 1e-5));
@@ -178,9 +178,7 @@ test("the covered pixels are filled by stencil parity into a supersampled target
     CANVAS_HEIGHT_PX * 2,
   ]);
 
-  const fans = names(calls, "drawArrays").filter(([mode]) => mode === "TRIANGLE_FAN");
-
-  assert.equal(fans.length, WORLD_COPIES.length * AREA_RINGS.length);
+  assert.equal(names(calls, "drawArrays").filter(([mode]) => mode === "TRIANGLE_FAN").length, 0);
 
   const quads = names(calls, "drawArrays").filter(([mode]) => mode === "TRIANGLE_STRIP");
 
@@ -188,6 +186,30 @@ test("the covered pixels are filled by stencil parity into a supersampled target
   assert.deepEqual(find("clearStencil"), [1]);
   assert.ok(index(calls, "stencilOp", ["KEEP", "KEEP", "INVERT"]) < lastIndex(calls, "drawArrays"));
   assert.ok(index(calls, "stencilFunc", ["EQUAL", 1, 1]) < lastIndex(calls, "drawArrays"));
+});
+
+test("every ring is drawn by one indexed draw per world copy", () => {
+  const { gl, calls } = fakeGl();
+  const [{ layer, setOpacity }] = createMaskLayers(options(), IDS);
+  setOpacity(1);
+
+  layer.prerender(gl, input());
+
+  const fanCount = AREA_RINGS.length;
+  const vertexCount = AREA_RINGS.reduce((total, ring) => total + ring.length + 1, 0);
+  const draws = names(calls, "drawElements");
+
+  assert.equal(draws.length, WORLD_COPIES.length);
+  for (const draw of draws) {
+    assert.deepEqual(draw, ["TRIANGLE_FAN", vertexCount + fanCount, "UNSIGNED_INT", 0]);
+  }
+
+  const indices = names(calls, "bufferData").find(([target]) => target === "ELEMENT_ARRAY_BUFFER")!;
+
+  assert.equal(
+    (indices[1] as Uint32Array).filter((index) => index === 0xffffffff).length,
+    fanCount,
+  );
 });
 
 test("the page colour paints the covered pixels", () => {
@@ -412,7 +434,7 @@ test("removing the layer frees every resource and a later add draws again", () =
   layer.onRemove(map, gl);
 
   assert.equal(names(calls, "deleteProgram").length, 2);
-  assert.equal(names(calls, "deleteBuffer").length, 1);
+  assert.equal(names(calls, "deleteBuffer").length, 2);
   assert.equal(names(calls, "deleteVertexArray").length, 1);
   assert.equal(names(calls, "deleteFramebuffer").length, 1);
   assert.equal(names(calls, "deleteRenderbuffer").length, 1);
@@ -449,7 +471,7 @@ test("removing one of two layers keeps the shared resources until the last is re
   fade.layer.onRemove(map, gl);
 
   assert.equal(names(calls, "deleteProgram").length, 2);
-  assert.equal(names(calls, "deleteBuffer").length, 1);
+  assert.equal(names(calls, "deleteBuffer").length, 2);
   assert.equal(names(calls, "deleteVertexArray").length, 1);
   assert.equal(names(calls, "deleteFramebuffer").length, 1);
   assert.equal(names(calls, "deleteRenderbuffer").length, 1);
@@ -489,9 +511,25 @@ const index = (calls: Call[], name: string, args: unknown[]) =>
 
 const lastIndex = (calls: Call[], name: string) => calls.map(([call]) => call).lastIndexOf(name);
 
+/** The fans that the index list holds, which a restart index separates. */
+function fansOf({ indices }: MaskGeometry) {
+  const fans: { first: number; count: number }[] = [];
+  let first = 0;
+
+  for (const [position, vertex] of indices.entries()) {
+    if (vertex !== 0xffffffff) continue;
+
+    fans.push({ first: indices[first], count: position - first });
+    first = position + 1;
+  }
+
+  return fans;
+}
+
 /** Whether the fans flip the parity bit an odd number of times at a longitude and latitude. */
 function isMasked(geometry: MaskGeometry, longitude: number, latitude: number) {
-  const { origin, vertices, outlines } = geometry;
+  const { origin, vertices } = geometry;
+  const outlines = fansOf(geometry);
   const x = (longitude + 180) / 360 - origin[0];
   const sine = Math.sin((latitude * Math.PI) / 180);
   const y = 0.5 - Math.log((1 + sine) / (1 - sine)) / (4 * Math.PI) - origin[1];
