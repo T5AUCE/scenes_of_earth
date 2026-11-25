@@ -42,6 +42,10 @@ export interface AreaHit {
   iso3: string | null;
   parent_name: string | null;
   parent_name_local?: string | null;
+  adm: number | null; // admin depth 0-3, or null for City and Urban area hits
+  state_name: string | null;
+  country_name: string | null;
+  match: "name" | "parent"; // whether the query matched the name or a parent
   bbox: Bbox;
   cells: number;
 }

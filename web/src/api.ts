@@ -38,14 +38,25 @@ export const getHealth = () => request<Health>("/api/health");
 /** The layers the backend can build, with the default selection. */
 export const getLayers = () => request<LayersResponse>("/api/layers");
 
-/** Named areas matching the query, optionally at one level only. */
-export const searchAreas = (query: string, level: string) =>
-  request<AreaHit[]>(searchUrl(query, level));
+/** One page of the area search, so the list shows 20 hits at a time. */
+export const SEARCH_PAGE_SIZE = 20;
 
-/** The area search URL; the level is left out when empty. */
-export function searchUrl(query: string, level: string) {
+/** One page of area search results with the total behind it. */
+export interface SearchResponse {
+  hits: AreaHit[];
+  total: number;
+}
+
+/** Named areas matching the query, optionally at one level only, one page at a time. */
+export const searchAreas = (query: string, level: string, offset = 0): Promise<SearchResponse> =>
+  request<SearchResponse>(searchUrl(query, level, offset));
+
+/** The area search URL; the level is left out when empty and the offset when zero. */
+export function searchUrl(query: string, level: string, offset = 0) {
   const parameters = new URLSearchParams({ q: query });
   if (level) parameters.set("level", level);
+  parameters.set("limit", String(SEARCH_PAGE_SIZE));
+  if (offset) parameters.set("offset", String(offset));
   return `/api/areas/search?${parameters}`;
 }
 

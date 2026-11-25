@@ -1083,3 +1083,231 @@ def test_delete_cgaz_removes_rows_tokens_clips_and_keeps_search_valid(tmp_path):
 
     assert db.delete_cgaz(path) == {"boundaries": 0, "search_names": 0, "land_clips": 0}
     db.require_search_names(path)
+
+
+def add_brazil_and_australia(path: Path) -> None:
+    """Brazil has states and municipalities only, Australia also has counties."""
+    db.init(path)
+    db.add_boundaries(
+        path,
+        "Overture Maps divisions",
+        [
+            boundary_row("ovt:BR", "country", "Brazil", iso3="BRA"),
+            boundary_row("ovt:BR-SP", "state", "São Paulo", "Brazil", "BRA"),
+            boundary_row("ovt:BR-MG", "state", "Minas Gerais", "Brazil", "BRA"),
+            boundary_row("ovt:BR-campinas", "municipality", "Campinas", "São Paulo", "BRA"),
+            boundary_row("ovt:BR-santos", "municipality", "Santos", "São Paulo", "BRA"),
+            boundary_row("ovt:BR-campos", "municipality", "Campos Altos", "Minas Gerais", "BRA"),
+            boundary_row("ovt:BR-city", "city", "Campinas City", "São Paulo", "BRA"),
+            boundary_row("ovt:AU", "country", "Australia", iso3="AUS"),
+            boundary_row("ovt:AU-QLD", "state", "Queensland", "Australia", "AUS"),
+            boundary_row("ovt:AU-brisbane", "county", "Brisbane", "Queensland", "AUS"),
+            boundary_row("ovt:AU-suburb", "municipality", "Indooroopilly", "Brisbane", "AUS"),
+        ],
+    )
+    with db.connect(path) as connection:
+        connection.execute("UPDATE boundaries SET state_name = parent_name WHERE iso3 = 'BRA'")
+        connection.execute("UPDATE boundaries SET state_name = 'Queensland' WHERE iso3 = 'AUS'")
+
+
+def hit_ids(path: Path, query: str, level: str | None = None, **page: int) -> list[str]:
+    return [hit["id"] for hit in db.search_page(path, query, level, **page).hits]
+
+
+def test_adm_levels_count_the_levels_each_country_has(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    assert hit_ids(path, "Campinas", "adm2") == ["ovt:BR-campinas"]
+    assert hit_ids(path, "Campinas", "adm3") == []
+    assert hit_ids(path, "Brisbane", "adm2") == ["ovt:AU-brisbane"]
+    assert hit_ids(path, "Indooroopilly", "adm3") == ["ovt:AU-suburb"]
+    assert hit_ids(path, "Campinas City", "city") == ["ovt:BR-city"]
+    assert hit_ids(path, "Brazil", "adm0") == ["ovt:BR"]
+
+
+def test_search_hits_carry_adm_state_and_country_names(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    campinas = db.search_page(path, "Campinas", "adm2").hits[0]
+    city = db.search_page(path, "Campinas City", "city").hits[0]
+    country = db.search_page(path, "Brazil", "adm0").hits[0]
+
+    assert (campinas["adm"], campinas["state_name"], campinas["country_name"]) == (
+        2,
+        "São Paulo",
+        "Brazil",
+    )
+    assert city["adm"] is None
+    assert country["adm"] == 0
+
+
+def test_search_lists_municipalities_of_a_named_country_alphabetically(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    result = db.search_page(path, "Brazil", "adm2")
+
+    assert [hit["id"] for hit in result.hits] == [
+        "ovt:BR-campinas",
+        "ovt:BR-campos",
+        "ovt:BR-santos",
+    ]
+    assert {hit["match"] for hit in result.hits} == {"parent"}
+    assert result.total == 3
+
+
+def test_search_lists_states_of_a_named_country_without_a_level(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    hits = db.search_page(path, "Brazil").hits
+
+    assert [(hit["id"], hit["match"]) for hit in hits] == [
+        ("ovt:BR", "name"),
+        ("ovt:BR-MG", "parent"),
+        ("ovt:BR-SP", "parent"),
+    ]
+
+
+def test_search_scopes_a_name_to_the_state_after_a_comma(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    assert hit_ids(path, "Campinas, São Paulo", "adm2") == ["ovt:BR-campinas"]
+    assert hit_ids(path, "Campinas, Minas Gerais", "adm2") == []
+    assert hit_ids(path, "Campinas Brazil", "adm2") == ["ovt:BR-campinas"]
+    assert hit_ids(path, "Santos São Paulo", "adm2") == ["ovt:BR-santos"]
+
+
+def test_search_lists_the_children_of_a_state_and_a_county(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    assert hit_ids(path, "São Paulo", "adm2") == ["ovt:BR-campinas", "ovt:BR-santos"]
+    assert hit_ids(path, "Brisbane", "adm3") == ["ovt:AU-suburb"]
+    assert hit_ids(path, "Australia", "adm3") == ["ovt:AU-suburb"]
+    assert hit_ids(path, "Brisbane", "adm1") == []
+
+
+def test_search_lists_own_name_hits_before_parent_hits(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+    db.add_boundaries(
+        path,
+        "Other source",
+        [
+            boundary_row(
+                "other:brazil-town",
+                "municipality",
+                "Brazil Town",
+                "Minas Gerais",
+                "BRA",
+                source="Other source",
+            )
+        ],
+    )
+
+    result = db.search_page(path, "Brazil", "adm2")
+
+    assert [(hit["id"], hit["match"]) for hit in result.hits][:2] == [
+        ("other:brazil-town", "name"),
+        ("ovt:BR-campinas", "parent"),
+    ]
+    assert result.total == 4
+    assert len({hit["id"] for hit in result.hits}) == len(result.hits)
+
+
+def test_search_pages_through_own_and_parent_hits(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+
+    first = hit_ids(path, "Brazil", "adm2", limit=2)
+    second = hit_ids(path, "Brazil", "adm2", limit=2, offset=2)
+
+    assert first == ["ovt:BR-campinas", "ovt:BR-campos"]
+    assert second == ["ovt:BR-santos"]
+
+
+def test_adm_depths_are_rebuilt_for_a_database_without_them(tmp_path):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+    with db.connect(path) as connection:
+        connection.execute("DELETE FROM boundary_depth")
+
+    db.ensure_schema(path)
+
+    assert hit_ids(path, "Campinas", "adm2") == ["ovt:BR-campinas"]
+
+
+def test_county_scope_lists_only_children_of_the_resolved_counties_state(tmp_path):
+    path = tmp_path / "soe.db"
+    db.init(path)
+    rows = [
+        boundary_row("us", "country", "United States", iso3="USA"),
+        boundary_row("Maine", "state", "Maine", "United States", "USA"),
+        boundary_row("Ohio", "state", "Ohio", "United States", "USA"),
+        boundary_row("Maine-county", "county", "Washington County", "Maine", "USA"),
+        boundary_row("Maine-town", "municipality", "Calais", "Washington County", "USA"),
+        boundary_row("Ohio-town", "municipality", "Marietta", "Washington County", "USA"),
+    ]
+    db.add_boundaries(path, "Overture Maps divisions", rows)
+    with db.connect(path) as connection:
+        connection.execute("UPDATE boundaries SET state_name = 'Maine' WHERE id LIKE 'Maine-%'")
+        connection.execute("UPDATE boundaries SET state_name = 'Ohio' WHERE id = 'Ohio-town'")
+
+    assert hit_ids(path, "Washington County", "adm3") == ["Maine-town"]
+
+
+def test_interrupted_depth_rebuild_is_retried_at_next_start(tmp_path, monkeypatch):
+    path = tmp_path / "soe.db"
+    add_brazil_and_australia(path)
+    with db.connect(path) as connection:
+        connection.execute("DELETE FROM boundary_depth")
+
+    def insert_one_then_fail(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "INSERT INTO boundary_depth (iso3, level, adm) VALUES ('BRA', 'state', 1)"
+        )
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(db, "_refresh_boundary_depths", insert_one_then_fail)
+    with pytest.raises(RuntimeError):
+        db.ensure_schema(path)
+    monkeypatch.undo()
+    db.ensure_schema(path)
+
+    assert hit_ids(path, "Campinas", "adm2") == ["ovt:BR-campinas"]
+
+
+def test_same_named_counties_without_children_do_not_use_up_the_parent_cap(tmp_path):
+    path = tmp_path / "soe.db"
+    db.init(path)
+    rows = [boundary_row("us", "country", "United States", iso3="USA")]
+    states = [f"State{number:02d}" for number in range(db.MAX_PARENT_AREAS + 2)]
+    for rank, state in enumerate(states):
+        rows.append(boundary_row(state, "state", state, "United States", "USA"))
+        rows.append(
+            boundary_row(
+                f"{state}-county", "county", "Washington County", state, "USA", cells=900 - rank
+            )
+        )
+    # Only the smallest counties, which rank after the cap, have towns.
+    for state in states[-2:]:
+        rows.append(
+            boundary_row(
+                f"{state}-town", "municipality", f"{state} town", "Washington County", "USA"
+            )
+        )
+    db.add_boundaries(path, "Overture Maps divisions", rows)
+    with db.connect(path) as connection:
+        for state in states:
+            connection.execute(
+                "UPDATE boundaries SET state_name = ? WHERE id LIKE ?", (state, f"{state}-%")
+            )
+
+    assert sorted(hit_ids(path, "Washington County", "adm3")) == [
+        f"{state}-town" for state in states[-2:]
+    ]
+    assert db.search_page(path, "Washington County", "adm3").total == 2

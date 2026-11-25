@@ -8,12 +8,13 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .country_names import OFFICIAL_NAMES
 
 SqlValue = str | int | float | None
 Record = dict[str, Any]  # one table row as column -> value
+SearchFilter = tuple[str, list[SqlValue]]  # WHERE fragment on boundaries and its arguments
 BoundaryValues = tuple[SqlValue, ...]  # one boundaries row in INSERT_BOUNDARY column order
 PreviewWrite = tuple[str, str, str | None, str]  # id, preview, expected digest, new digest
 # Land clip, display outline, solid land borders and disputed land borders, as WKB.
@@ -62,6 +63,14 @@ CREATE TABLE IF NOT EXISTS boundaries (
 );
 
 CREATE INDEX IF NOT EXISTS ix_boundaries_name ON boundaries(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS ix_boundaries_level_iso3 ON boundaries(level, iso3, cells DESC);
+
+CREATE TABLE IF NOT EXISTS boundary_depth (
+    iso3 TEXT NOT NULL,
+    level TEXT NOT NULL,
+    adm INTEGER NOT NULL,
+    PRIMARY KEY (iso3, level)
+);
 
 CREATE TABLE IF NOT EXISTS admin_kinds (
     iso3 TEXT NOT NULL,
@@ -132,6 +141,42 @@ SHADOWED_SYNTHETIC_COUNTRY = (
     "AND boundaries.iso3 IS NOT NULL AND boundaries.iso3 != '' "
     "AND EXISTS (SELECT 1 FROM imported_country_iso3 WHERE iso3 = boundaries.iso3)"
 )
+# Created after the columns migration because state_name may be a migrated column.
+CHILDREN_INDEX = (
+    "CREATE INDEX IF NOT EXISTS ix_boundaries_children "
+    "ON boundaries(level, iso3, parent_name, state_name)"
+)
+# Stored levels that count as ADM levels, from the largest area to the smallest.
+ADM_STORED_LEVELS = ("state", "county", "municipality")
+SEARCH_LEVELS = ("adm0", "adm1", "adm2", "adm3", "city", "urban")
+MIN_PARENT_QUERY_CHARS = 2
+MAX_PARENT_QUERY_WORDS = 6
+MAX_PARENT_AREAS = 50  # parent areas searched at once, which bounds the size of the query
+MAX_PARENT_CANDIDATES = 500  # same-named parents looked at, since many have no children
+OWN_NAME_COUNT_CAP = 1000  # more than any page window reaches, so a larger total is not counted
+PARENT_COUNT_CAP = 20_000
+
+# Stored types vary by country, so labels cannot use a fixed ADM number.
+SEARCH_COLUMNS = (
+    "boundaries.id, boundaries.name, boundaries.level, boundaries.iso3, "
+    "boundaries.parent_name, boundaries.state_name, boundaries.name_local, "
+    "boundaries.parent_name_local, boundaries.bbox_w, boundaries.bbox_s, boundaries.bbox_e, "
+    "boundaries.bbox_n, boundaries.cells, admin_kinds.kind AS kind, "
+    "CASE boundaries.level WHEN 'country' THEN 0 ELSE boundary_depth.adm END AS adm, "
+    "(SELECT countries.name FROM boundaries AS countries WHERE countries.level = 'country' "
+    "AND countries.iso3 = boundaries.iso3 "
+    "ORDER BY (countries.id LIKE '%+overseas'), countries.cells DESC LIMIT 1) AS country_name"
+)
+SEARCH_FROM = (
+    "FROM boundaries "
+    "LEFT JOIN admin_kinds ON admin_kinds.iso3 = boundaries.iso3 "
+    "AND admin_kinds.level = boundaries.level "
+    "LEFT JOIN boundary_depth ON boundary_depth.iso3 = boundaries.iso3 "
+    "AND boundary_depth.level = boundaries.level"
+)
+NAME_MATCH = (
+    "boundaries.id IN (SELECT boundary_id FROM boundary_names WHERE name LIKE ? ESCAPE '!')"
+)
 ACTIVE_STATUSES = "('queued','running')"
 
 SQLITE_TIMEOUT_SECS = 5
@@ -157,6 +202,11 @@ class Busy(Exception):
     """Too many queued or running scene jobs."""
 
 
+class SearchResult(NamedTuple):
+    hits: list[Record]  # the requested page, each with a "match" of "name" or "parent"
+    total: int  # all hits, counted up to the caps above
+
+
 def init(path: Path | str) -> None:
     """Create tables; jobs that were queued or running when the process died are marked failed."""
     ensure_schema(path)
@@ -174,6 +224,8 @@ def ensure_schema(path: Path | str) -> None:
         # The old per-month revision cache is only a cache, so it is dropped, not migrated.
         connection.execute("DROP TABLE IF EXISTS source_revisions")
         _add_missing_columns(connection)
+        connection.execute(CHILDREN_INDEX)
+        _build_missing_boundary_depths(connection)
 
 
 def require_search_names(path: Path | str) -> None:
@@ -259,13 +311,13 @@ def _add_missing_columns(connection: sqlite3.Connection) -> None:
 def _ensure_boundary_search_columns(
     connection: sqlite3.Connection, boundaries_columns: set[str] | None = None
 ) -> None:
-    """Give a database created before local names and aliases existed their columns."""
+    """Give a database created before local names, states and aliases existed their columns."""
     if boundaries_columns is None:
         boundaries_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(boundaries)")
         }
 
-    for column in ("name_local", "parent_name_local", "aliases"):
+    for column in ("name_local", "parent_name_local", "state_name", "aliases"):
         if column not in boundaries_columns:
             try:
                 connection.execute(f"ALTER TABLE boundaries ADD COLUMN {column} TEXT")
@@ -315,25 +367,77 @@ def _ensure_land_clips_disputed(connection: sqlite3.Connection) -> None:
 
 
 def search(path: Path | str, query: str, level: str | None = None, limit: int = 20) -> list[Record]:
-    """Boundaries whose name, local name or alias starts with `query`, or continues with it.
+    """The first page of `search_page` hits."""
+    return search_page(path, query, level, limit).hits
 
-    A match continues with the query when the query starts at a word boundary inside the name,
-    so later words and phrases match as well as prefixes. Countries also match their official
-    long name under the same rules, after direct matches. A plain country ranks above its
-    combined area, which shares its level but holds more cells. A sample country stays listed
-    only while no imported country shares its iso3.
+
+def search_page(
+    path: Path | str, query: str, level: str | None = None, limit: int = 20, offset: int = 0
+) -> SearchResult:
+    """Boundaries whose name matches `query`, then those inside an area the query names.
+
+    A name matches when it, a local name or an alias starts with the query or continues with
+    it at a word boundary. Countries also match their official long name under the same rules,
+    after direct matches. A plain country ranks above its combined area, which shares its level
+    but holds more cells. A sample country stays listed only while no imported country shares
+    its iso3. After the own-name hits come the areas inside a country, state or county that the
+    query names, such as the municipalities of "Brazil", in alphabetical order.
+
+    `level` is one of SEARCH_LEVELS. The total counts own-name hits only up to a cap.
     """
-    # User text must match literally, so LIKE wildcards are escaped with '!'.
-    query = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-    prefix_pattern, word_pattern = f"{query}%", f"% {query}%"
+    with connect(path) as connection:
+        own_filter = _own_name_filter(query, level)
+        own_total = _count_hits(connection, own_filter, OWN_NAME_COUNT_CAP)
+        hits = _own_name_hits(connection, own_filter, query, limit, offset)
 
-    where = (
-        "(boundaries.id IN (SELECT boundary_id FROM boundary_names WHERE name LIKE ? ESCAPE '!'))"
-    )
-    where += f" AND NOT ({SHADOWED_SYNTHETIC_COUNTRY})"
-    if level:
+        parent_filter = _parent_filter(connection, query, level)
+        if parent_filter is None:
+            return SearchResult(hits, own_total)
+
+        parent_total = _count_hits(connection, parent_filter, PARENT_COUNT_CAP)
+        if len(hits) < limit:
+            hits += _parent_hits(
+                connection, parent_filter, limit - len(hits), max(0, offset - own_total)
+            )
+
+        return SearchResult(hits, own_total + parent_total)
+
+
+def _escape_like(text: str) -> str:
+    """User text must match literally, so LIKE wildcards are escaped with '!'."""
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _own_name_filter(query: str, level: str | None) -> SearchFilter:
+    where = f"{NAME_MATCH} AND NOT ({SHADOWED_SYNTHETIC_COUNTRY})"
+    arguments: list[SqlValue] = [f"{_escape_like(query)}%"]
+    if level == "adm0":
+        where += " AND boundaries.level = 'country'"
+    elif level is not None and level.startswith("adm"):
+        where += " AND boundary_depth.adm = ?"
+        arguments.append(int(level[3:]))
+    elif level is not None:
         where += " AND boundaries.level = ?"
+        arguments.append(level)
 
+    return where, arguments
+
+
+def _count_hits(connection: sqlite3.Connection, hit_filter: SearchFilter, cap: int) -> int:
+    where, arguments = hit_filter
+    row = connection.execute(
+        f"SELECT COUNT(*) FROM (SELECT 1 {SEARCH_FROM} WHERE {where} LIMIT ?)",  # noqa: S608 - only constants shape the query.
+        [*arguments, cap],
+    ).fetchone()
+
+    return row[0]
+
+
+def _own_name_hits(
+    connection: sqlite3.Connection, own_filter: SearchFilter, query: str, limit: int, offset: int
+) -> list[Record]:
+    where, arguments = own_filter
+    escaped = _escape_like(query)
     # Combined areas share their country's level but hold more cells, so one sorts first.
     order_by = (
         "(boundaries.name LIKE ? ESCAPE '!') DESC, "
@@ -341,22 +445,129 @@ def search(path: Path | str, query: str, level: str | None = None, limit: int = 
         f"{LEVEL_RANK}, (boundaries.id LIKE '%+overseas') ASC, "
         "boundaries.cells DESC, boundaries.name"
     )
-    sql = (
-        "SELECT boundaries.id, boundaries.name, boundaries.level, boundaries.iso3, "  # noqa: S608 - only constants shape the query.
-        "boundaries.parent_name, boundaries.name_local, boundaries.parent_name_local, "
-        "boundaries.bbox_w, boundaries.bbox_s, boundaries.bbox_e, "
-        "boundaries.bbox_n, boundaries.cells, admin_kinds.kind AS kind FROM boundaries "
-        "LEFT JOIN admin_kinds ON admin_kinds.iso3 = boundaries.iso3 "
-        "AND admin_kinds.level = boundaries.level "
-        f"WHERE {where} ORDER BY {order_by} LIMIT ?"
+    prefix_pattern, word_pattern = f"{escaped}%", f"% {escaped}%"
+    rows = connection.execute(
+        f"SELECT {SEARCH_COLUMNS} {SEARCH_FROM} WHERE {where} ORDER BY {order_by} LIMIT ? OFFSET ?",
+        [*arguments, prefix_pattern, prefix_pattern, word_pattern, limit, offset],
     )
 
-    arguments: list[SqlValue] = [prefix_pattern]
-    arguments += [level] if level else []
-    arguments += [prefix_pattern, prefix_pattern, word_pattern, limit]
+    return [{**row, "match": "name"} for row in rows]
 
-    with connect(path) as connection:
-        return [dict(row) for row in connection.execute(sql, arguments)]
+
+def _parent_hits(
+    connection: sqlite3.Connection, parent_filter: SearchFilter, limit: int, offset: int
+) -> list[Record]:
+    where, arguments = parent_filter
+    rows = connection.execute(
+        f"SELECT {SEARCH_COLUMNS} {SEARCH_FROM} WHERE {where} "
+        "ORDER BY boundaries.name COLLATE NOCASE, boundaries.id LIMIT ? OFFSET ?",
+        [*arguments, limit, offset],
+    )
+
+    return [{**row, "match": "parent"} for row in rows]
+
+
+def _parent_filter(
+    connection: sqlite3.Connection, query: str, level: str | None
+) -> SearchFilter | None:
+    """The areas inside any country, state or county that part of the query names, if any."""
+    if level == "adm0":
+        return None
+
+    scopes: list[SearchFilter] = []
+    for own_part, parent_part in _query_splits(query):
+        for parent in _find_parents(connection, parent_part):
+            child_level = _child_level(connection, parent, level)
+            scope = _inside_parent(parent, child_level, own_part) if child_level else None
+            if scope is not None and scope not in scopes and _has_areas(connection, scope):
+                scopes.append(scope)
+            if len(scopes) >= MAX_PARENT_AREAS:
+                break
+
+    if not scopes:
+        return None
+
+    scopes = scopes[:MAX_PARENT_AREAS]
+    inside_any = " OR ".join(where for where, _ in scopes)
+    arguments = [argument for _, scope_arguments in scopes for argument in scope_arguments]
+
+    # Hits that match by their own name are already listed first.
+    where = f"({inside_any}) AND NOT ({NAME_MATCH})"
+    return where, [*arguments, f"{_escape_like(query)}%"]
+
+
+def _has_areas(connection: sqlite3.Connection, scope: SearchFilter) -> bool:
+    """Whether the scope holds any area, so same-named parents without children use no slot."""
+    where, arguments = scope
+    row = connection.execute(f"SELECT 1 FROM boundaries WHERE {where} LIMIT 1", arguments)  # noqa: S608 - the filter joins code constants and placeholders.
+
+    return row.fetchone() is not None
+
+
+def _query_splits(query: str) -> list[tuple[str, str]]:
+    """(own part, parent part) pairs of a query, splitting at a comma or else between words."""
+    if "," in query:
+        own_part, parent_part = (part.strip() for part in query.split(",", 1))
+        return [(own_part, parent_part)] if parent_part else []
+
+    words = query.split()[:MAX_PARENT_QUERY_WORDS]
+    splits = [("", " ".join(words))]
+    for index in range(1, len(words)):
+        head, tail = " ".join(words[:index]), " ".join(words[index:])
+        splits += [(head, tail), (tail, head)]
+
+    return splits
+
+
+def _find_parents(connection: sqlite3.Connection, parent_part: str) -> list[Record]:
+    """Countries, states and counties whose name starts with `parent_part`, largest first."""
+    if len(parent_part) < MIN_PARENT_QUERY_CHARS:
+        return []
+
+    rows = connection.execute(
+        "SELECT boundaries.level, boundaries.name, boundaries.iso3, boundaries.state_name, "
+        "CASE boundaries.level WHEN 'country' THEN 0 ELSE boundary_depth.adm END AS adm "
+        f"{SEARCH_FROM} WHERE {NAME_MATCH} AND boundaries.level IN ('country', 'state', 'county') "
+        f"AND boundaries.iso3 IS NOT NULL AND NOT ({SHADOWED_SYNTHETIC_COUNTRY}) "
+        f"ORDER BY {LEVEL_RANK}, (boundaries.id LIKE '%+overseas'), boundaries.cells DESC LIMIT ?",
+        (f"{_escape_like(parent_part)}%", MAX_PARENT_CANDIDATES),
+    )
+
+    return [dict(row) for row in rows]
+
+
+def _child_level(connection: sqlite3.Connection, parent: Record, level: str | None) -> str | None:
+    """The stored level to list inside `parent`, or None when it has none below it."""
+    if level in ("city", "urban"):
+        return level
+
+    child_adm = int(level[3:]) if level else parent["adm"] + 1
+    if child_adm <= parent["adm"]:
+        return None
+
+    row = connection.execute(
+        "SELECT level FROM boundary_depth WHERE iso3 = ? AND adm = ?", (parent["iso3"], child_adm)
+    ).fetchone()
+
+    return row["level"] if row else None
+
+
+def _inside_parent(parent: Record, child_level: str, own_part: str) -> SearchFilter:
+    """Areas of `child_level` inside `parent`, narrowed to names that start with `own_part`."""
+    where = "(boundaries.level = ? AND boundaries.iso3 = ?"
+    arguments: list[SqlValue] = [child_level, parent["iso3"]]
+    if parent["level"] == "state":
+        where += " AND boundaries.state_name = ?"
+        arguments.append(parent["name"])
+    elif parent["level"] == "county":
+        where += " AND boundaries.state_name IS ? AND boundaries.parent_name = ?"
+        arguments += [parent["state_name"], parent["name"]]
+
+    if own_part:
+        where += f" AND {NAME_MATCH}"
+        arguments.append(f"{_escape_like(own_part)}%")
+
+    return where + ")", arguments
 
 
 def get_boundary(path: Path | str, boundary_id: str, with_geometry: bool = True) -> Record | None:
@@ -562,6 +773,7 @@ def _delete_cgaz_connection(connection: sqlite3.Connection) -> dict[str, int]:
         "AND iso3 IS NOT NULL AND iso3 != ''"
     )
     _refresh_search_migration(connection)
+    _refresh_boundary_depths(connection)
 
     return {"boundaries": boundaries, "search_names": names, "land_clips": clips}
 
@@ -616,6 +828,7 @@ def _insert_source_search_state(
         )
 
     _refresh_search_migration(connection)
+    _refresh_boundary_depths(connection)
 
     return stored
 
@@ -633,6 +846,41 @@ def _refresh_search_migration(connection: sqlite3.Connection) -> None:
         ")",
         (SEARCH_MIGRATION_VERSION, now()),
     )
+
+
+def _build_missing_boundary_depths(connection: sqlite3.Connection) -> None:
+    """Build the depth table when it is empty, so an interrupted build leaves nothing behind."""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        if connection.execute("SELECT 1 FROM boundary_depth LIMIT 1").fetchone() is None:
+            _refresh_boundary_depths(connection)
+
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+
+
+def _refresh_boundary_depths(connection: sqlite3.Connection) -> None:
+    """Number each country's stored levels as ADM1, ADM2 and ADM3 by the levels it has."""
+    marks = ", ".join("?" for _ in ADM_STORED_LEVELS)
+    present: dict[str, set[str]] = {}
+    for row in connection.execute(
+        f"SELECT DISTINCT iso3, level FROM boundaries WHERE level IN ({marks}) "  # noqa: S608 - only placeholders are joined in.
+        "AND iso3 IS NOT NULL AND iso3 != ''",
+        ADM_STORED_LEVELS,
+    ):
+        present.setdefault(row["iso3"], set()).add(row["level"])
+
+    depths = [
+        (iso3, level, adm)
+        for iso3, levels in present.items()
+        for adm, level in enumerate(
+            (level for level in ADM_STORED_LEVELS if level in levels), start=1
+        )
+    ]
+    connection.execute("DELETE FROM boundary_depth")
+    connection.executemany("INSERT INTO boundary_depth (iso3, level, adm) VALUES (?, ?, ?)", depths)
 
 
 def _insert_name_batch(

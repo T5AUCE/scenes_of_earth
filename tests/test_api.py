@@ -79,16 +79,86 @@ def test_health_and_search(env):
     client, _, _ = env
     assert client.get("/api/health").json()["ok"] is True
 
-    hits = client.get("/api/areas/search", params={"q": "nair"}).json()
+    hits = client.get("/api/areas/search", params={"q": "nair"}).json()["hits"]
     assert hits[0]["id"] == "ovt:NBO" and hits[0]["parent_name"] == "Kenya"
 
-    county = client.get("/api/areas/search", params={"q": "county"}).json()[0]
+    county = client.get("/api/areas/search", params={"q": "county"}).json()["hits"][0]
     assert county["name"] == "Washington County"
 
     assert client.get("/api/areas/search", params={"q": "x", "level": "planet"}).status_code == 422
 
     assert "geometry" in client.get("/api/areas/ovt:NBO").json()
     assert client.get("/api/areas/nope").status_code == 404
+
+
+def add_brazil_municipalities(db_path: str) -> None:
+    source = "Other source"
+    db.add_boundaries(
+        db_path,
+        source,
+        [
+            boundary_row("other:BR", "country", "Brazil", iso3="BRA", source=source),
+            boundary_row("other:BR-SP", "state", "São Paulo", "Brazil", "BRA", source=source),
+            boundary_row(
+                "other:BR-camp", "municipality", "Campinas", "São Paulo", "BRA", source=source
+            ),
+            boundary_row(
+                "other:BR-santos", "municipality", "Santos", "São Paulo", "BRA", source=source
+            ),
+        ],
+    )
+    with db.connect(db_path) as connection:
+        connection.execute("UPDATE boundaries SET state_name = parent_name WHERE iso3 = 'BRA'")
+
+
+def test_search_hits_carry_adm_names_total_and_match(env):
+    client, _, tmp_path = env
+    add_brazil_municipalities(str(tmp_path / "soe.db"))
+
+    body = client.get("/api/areas/search", params={"q": "Brazil", "level": "adm2"}).json()
+    comma = client.get("/api/areas/search", params={"q": "Campinas, São Paulo"}).json()
+
+    assert body["total"] == 2
+    first = body["hits"][0]
+    assert first["id"] == "other:BR-camp"
+    assert (first["adm"], first["match"]) == (2, "parent")
+    assert (first["state_name"], first["country_name"]) == ("São Paulo", "Brazil")
+    assert [hit["id"] for hit in comma["hits"]] == ["other:BR-camp"]
+
+
+def test_search_pages_with_offset(env):
+    client, _, tmp_path = env
+    add_brazil_municipalities(str(tmp_path / "soe.db"))
+    params = {"q": "Brazil", "level": "adm2", "limit": 1}
+
+    first = client.get("/api/areas/search", params=params).json()
+    second = client.get("/api/areas/search", params={**params, "offset": 1}).json()
+
+    assert [hit["id"] for hit in first["hits"]] == ["other:BR-camp"]
+    assert [hit["id"] for hit in second["hits"]] == ["other:BR-santos"]
+    assert first["total"] == second["total"] == 2
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"level": "planet"},
+        {"level": "county"},
+        {"limit": 0},
+        {"limit": 51},
+        {"offset": -1},
+        {"offset": 201},
+    ],
+)
+def test_search_rejects_bad_parameters_before_reading(env, monkeypatch, params):
+    client, _, _ = env
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("search read the database")
+
+    monkeypatch.setattr(db, "search_page", fail)
+
+    assert client.get("/api/areas/search", params={"q": "x", **params}).status_code == 422
 
 
 def test_search_hides_sample_country_covered_by_import(env):
@@ -103,7 +173,7 @@ def test_search_hides_sample_country_covered_by_import(env):
         db_path, "Overture Maps divisions", [boundary_row("ovt:KE", "country", "Kenya", iso3="KEN")]
     )
 
-    hits = client.get("/api/areas/search", params={"q": "Kenya"}).json()
+    hits = client.get("/api/areas/search", params={"q": "Kenya"}).json()["hits"]
 
     assert [hit["id"] for hit in hits] == ["ovt:KE"]
     assert client.get("/api/areas/sample:kenya").json()["name"] == "Kenya"
@@ -114,7 +184,7 @@ def test_search_hits_carry_each_countrys_own_level_name(env):
     db_path = str(tmp_path / "soe.db")
     db.set_admin_kinds(db_path, [("KEN", "state", "County")])
 
-    hits = client.get("/api/areas/search", params={"q": "nair"}).json()
+    hits = client.get("/api/areas/search", params={"q": "nair"}).json()["hits"]
 
     assert hits[0]["kind"] == "County"
     assert client.get("/api/areas/ovt:NBO").json()["kind"] == "County"
@@ -123,7 +193,7 @@ def test_search_hits_carry_each_countrys_own_level_name(env):
 def test_search_hits_without_stored_names_carry_null_kind(env):
     client, _, _ = env
 
-    hits = client.get("/api/areas/search", params={"q": "county"}).json()
+    hits = client.get("/api/areas/search", params={"q": "county"}).json()["hits"]
 
     assert hits[0]["name"] == "Washington County" and hits[0]["kind"] is None
 
@@ -166,7 +236,7 @@ def test_search_hits_and_detail_carry_local_names(env):
 
     db.sync_search_names(db_path)
 
-    hits = client.get("/api/areas/search", params={"q": "breizh"}).json()
+    hits = client.get("/api/areas/search", params={"q": "breizh"}).json()["hits"]
 
     assert hits[0]["id"] == "ovt:FR-BRE"
     assert hits[0]["name_local"] == "Bretagne"
@@ -177,7 +247,7 @@ def test_search_hits_and_detail_carry_local_names(env):
     assert detail["name_local"] == "Bretagne"
     assert detail["parent_name_local"] == "France"
 
-    legacy = client.get("/api/areas/search", params={"q": "nair"}).json()[0]
+    legacy = client.get("/api/areas/search", params={"q": "nair"}).json()["hits"][0]
 
     assert legacy["name_local"] is None and legacy["parent_name_local"] is None
 
@@ -187,7 +257,7 @@ def test_sample_search_hits_carry_null_kind(tmp_path, monkeypatch):
     app = create_app(tmp_path / "soe.db", tmp_path / "scenes", make_registry(SyntheticSource()))
 
     with TestClient(app) as client:
-        hits = client.get("/api/areas/search", params={"q": "Kenya"}).json()
+        hits = client.get("/api/areas/search", params={"q": "Kenya"}).json()["hits"]
 
     assert hits and all(hit["kind"] is None for hit in hits)
 
@@ -1277,7 +1347,9 @@ def test_sample_areas_seed_only_in_synthetic_mode_and_when_empty(tmp_path, monke
 
     def sample_ids(client: TestClient) -> set[str]:
         names = ["Kenya", "Fiji", "Nairobi", "Cusco", "Burkina"]
-        hits = [client.get("/api/areas/search", params={"q": name}).json() for name in names]
+        hits = [
+            client.get("/api/areas/search", params={"q": name}).json()["hits"] for name in names
+        ]
         return {hit["id"] for found in hits for hit in found if hit["id"].startswith("sample:")}
 
     with TestClient(app_in("real")) as client:

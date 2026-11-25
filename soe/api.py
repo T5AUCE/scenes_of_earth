@@ -17,8 +17,9 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -62,8 +63,8 @@ _geometry_cache_lock = threading.Lock()
 GZIP_MINIMUM_SIZE_BYTES = 1000
 
 MAX_BODY_BYTES = 1_000_000
-LEVELS = ("country", "state", "county", "city", "urban")
 MAX_SEARCH_LIMIT = 50
+MAX_SEARCH_OFFSET = 200
 
 DEFAULT_MAX_BUILDS = 1
 DEFAULT_MAX_QUEUE = 20
@@ -127,17 +128,21 @@ def create_app(
         }
 
     @app.get("/api/areas/search", response_model=None)
-    def search(q: str, level: str | None = None, limit: int = 20) -> list[JsonObject]:
-        if level is not None and level not in LEVELS:
-            raise HTTPException(422, "level must be one of " + ", ".join(LEVELS))
+    def search(
+        q: str,
+        level: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_SEARCH_LIMIT)] = 20,
+        offset: Annotated[int, Query(ge=0, le=MAX_SEARCH_OFFSET)] = 0,
+    ) -> JsonObject:
+        if level is not None and level not in db.SEARCH_LEVELS:
+            raise HTTPException(422, "level must be one of " + ", ".join(db.SEARCH_LEVELS))
 
         query = q.strip()
         if not query:
-            return []
+            return {"hits": [], "total": 0}
 
-        clamped_limit = max(1, min(limit, MAX_SEARCH_LIMIT))
-        rows = db.search(db_path, query, level, clamped_limit)
-        return [_area_out(row) for row in rows]
+        result = db.search_page(db_path, query, level, limit, offset)
+        return {"hits": [_hit_out(row) for row in result.hits], "total": result.total}
 
     @app.get("/api/areas/{area_id:path}", response_model=None)
     def get_area(area_id: str, request: Request) -> JSONResponse | Response:
@@ -263,6 +268,16 @@ def _area_out(row: db.Record) -> JsonObject:
         "parent_name_local": row["parent_name_local"],
         "bbox": [row["bbox_w"], row["bbox_s"], row["bbox_e"], row["bbox_n"]],
         "cells": row["cells"],
+    }
+
+
+def _hit_out(row: db.Record) -> JsonObject:
+    return {
+        **_area_out(row),
+        "adm": row["adm"],
+        "state_name": row["state_name"],
+        "country_name": row["country_name"],
+        "match": row["match"],
     }
 
 

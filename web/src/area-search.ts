@@ -2,7 +2,7 @@
 import type { Geometry } from "geojson";
 import type { Map as MapLibreMap } from "maplibre-gl";
 
-import { getArea, searchAreas } from "./api";
+import { SEARCH_PAGE_SIZE, getArea, searchAreas } from "./api";
 import { nextOptionIndex } from "./combobox";
 import { makeHtmlElement } from "./html";
 import {
@@ -22,21 +22,25 @@ import { shiftLongitudes, worldShift } from "./render/mercator";
 import type { AreaFeature, AreaHit, Bbox } from "./types";
 
 const SEARCH_DEBOUNCE_MS = 300;
+// The list stops paging here, so huge country lists stay out of the DOM.
+const MAX_SHOWN_HITS = 200;
 export const NO_AREA_TEXT = "No area selected";
 const AREA_PREFIX = "Currently selected - ";
 const AREA_LEVELS = [
   { value: "", label: "Any Level" },
-  { value: "country", label: "ADM0" },
-  { value: "state", label: "ADM1" },
-  { value: "county", label: "ADM2" },
+  { value: "adm0", label: "ADM0" },
+  { value: "adm1", label: "ADM1" },
+  { value: "adm2", label: "ADM2" },
+  { value: "adm3", label: "ADM3" },
   { value: "city", label: "City" },
   { value: "urban", label: "Urban area" },
 ];
 // Results name the official admin level rather than each country's local word for it.
 const LEVEL_LABELS = new Map([
-  ["country", "ADM0"],
-  ["state", "ADM1"],
-  ["county", "ADM2"],
+  ["adm0", "ADM0"],
+  ["adm1", "ADM1"],
+  ["adm2", "ADM2"],
+  ["adm3", "ADM3"],
   ["city", "City"],
   ["urban", "Urban area"],
 ]);
@@ -71,6 +75,11 @@ export function bindAreaSearch(
   let pickCount = 0;
   let shownHits: AreaHit[] = [];
   let hitItems: HTMLElement[] = [];
+  let moreItem: HTMLElement | null = null;
+  let totalHits = 0;
+  let isLoadingMore = false;
+  let lastQuery = "";
+  let lastLevel = "";
   let activeIndex = -1;
   // Hiding keeps the geometry so leaving the scene can show it again.
   let lastOutline: Geometry | null = null;
@@ -94,6 +103,10 @@ export function bindAreaSearch(
 
   const scheduleSearch = () => {
     clearTimeout(searchTimer);
+
+    // A newer query or level is on its way, so pending pages must never land on this list.
+    searchCount++;
+    closeResults();
     searchTimer = setTimeout(() => void runSearch(), SEARCH_DEBOUNCE_MS);
   };
 
@@ -114,16 +127,22 @@ export function bindAreaSearch(
 
     if (!query) return;
 
+    lastQuery = query;
+    lastLevel = level.value;
+
     try {
-      const hits = await searchAreas(query, level.value);
+      const response = await searchAreas(query, level.value);
 
       // A newer search has started, so these hits are stale.
       if (thisSearch !== searchCount) return;
 
-      if (!hits.length) showMessage("No matches");
+      totalHits = response.total;
 
-      shownHits = hits;
-      hitItems = hits.map(showHit);
+      if (!totalHits) showMessage("No matches");
+
+      shownHits = response.hits;
+      hitItems = shownHits.map(showHit);
+      appendMoreItem();
       openResults();
     } catch (error) {
       if (thisSearch !== searchCount) return;
@@ -153,6 +172,77 @@ export function bindAreaSearch(
     return item;
   }
 
+  function hasMoreHits() {
+    return shownHits.length < totalHits && shownHits.length < MAX_SHOWN_HITS;
+  }
+
+  function appendMoreItem() {
+    if (!hasMoreHits()) return;
+
+    const item = makeHtmlElement("li", `Show ${SEARCH_PAGE_SIZE} more`, results);
+    item.id = `${results.id}-more`;
+    item.setAttribute("role", "option");
+
+    // Mouse down, not click, so the load happens before the input loses focus.
+    item.onmousedown = (event) => {
+      event.preventDefault();
+      void loadMore();
+    };
+
+    moreItem = item;
+    hitItems.push(item);
+  }
+
+  async function loadMore() {
+    if (isLoadingMore || !hasMoreHits()) return;
+
+    const thisSearch = searchCount;
+    const offset = shownHits.length;
+    const activeWasMore = activeIndex >= offset;
+    isLoadingMore = true;
+
+    try {
+      const response = await searchAreas(lastQuery, lastLevel, offset);
+
+      // A newer search has started or the list closed, so these hits are stale.
+      if (thisSearch !== searchCount || !isLoadingMore) return;
+
+      totalHits = response.total;
+      appendHits(response.hits, activeWasMore);
+    } catch {
+      // A newer search has started or the list closed, so this failure is stale.
+      if (thisSearch !== searchCount || !isLoadingMore) return;
+
+      // The loaded hits stay, so the more item reports the failure and offers a retry.
+      if (moreItem) {
+        moreItem.textContent = `Show ${SEARCH_PAGE_SIZE} more (load failed, try again)`;
+      }
+    } finally {
+      if (thisSearch === searchCount) isLoadingMore = false;
+    }
+  }
+
+  function appendHits(hits: AreaHit[], activeWasMore: boolean) {
+    const firstNewIndex = shownHits.length;
+
+    if (moreItem) {
+      moreItem.remove();
+      hitItems.pop();
+      moreItem = null;
+    }
+
+    const room = MAX_SHOWN_HITS - shownHits.length;
+    const capped = hits.slice(0, room);
+    shownHits.push(...capped);
+    hitItems.push(...capped.map((hit, index) => showHit(hit, firstNewIndex + index)));
+    appendMoreItem();
+
+    if (!activeWasMore) return;
+
+    if (moreItem) setActive(hitItems.length - 1);
+    else if (firstNewIndex < hitItems.length) setActive(firstNewIndex);
+  }
+
   function refreshNames(previous: NamePreference) {
     shownHits.forEach((hit, index) => {
       hitItems[index].textContent = hitText(hit);
@@ -169,12 +259,40 @@ export function bindAreaSearch(
   }
 
   function hitText(hit: AreaHit) {
-    const level = LEVEL_LABELS.get(hit.level) ?? hit.level;
     const name = preferredName(hit.name, hit.name_local, preference);
     const parent = hit.parent_name
       ? preferredName(hit.parent_name, hit.parent_name_local, preference)
       : null;
-    return [name, parent, level].filter(Boolean).join(" · ");
+    return dedupeParts([name, parent, hit.state_name, hit.country_name, levelLabel(hit)]).join(
+      " · ",
+    );
+  }
+
+  // A country hit repeats its own name as the country, so repeated chain parts fall away.
+  function dedupeParts(parts: (string | null | undefined)[]) {
+    const seen = new Set<string>();
+    const kept: string[] = [];
+
+    for (const part of parts) {
+      const text = part?.trim();
+
+      if (!text) continue;
+
+      const key = text.toLowerCase();
+
+      if (seen.has(key)) continue;
+
+      seen.add(key);
+      kept.push(text);
+    }
+
+    return kept;
+  }
+
+  function levelLabel(hit: AreaHit) {
+    if (hit.adm === null || hit.adm === undefined) return LEVEL_LABELS.get(hit.level) ?? hit.level;
+
+    return `ADM${hit.adm}`;
   }
 
   function pick(hit: AreaHit) {
@@ -245,6 +363,12 @@ export function bindAreaSearch(
     if (activeIndex < 0) return;
 
     event.preventDefault();
+
+    if (activeIndex >= shownHits.length) {
+      void loadMore();
+      return;
+    }
+
     pick(shownHits[activeIndex]);
   }
 
@@ -277,6 +401,9 @@ export function bindAreaSearch(
     results.hidden = true;
     shownHits = [];
     hitItems = [];
+    moreItem = null;
+    totalHits = 0;
+    isLoadingMore = false;
     activeIndex = -1;
     search.setAttribute("aria-expanded", "false");
     search.removeAttribute("aria-activedescendant");

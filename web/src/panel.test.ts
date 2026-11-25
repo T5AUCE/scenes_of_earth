@@ -40,29 +40,29 @@ test("search results show the admin level, not the local kind", async (context) 
   assert.deepEqual(await resultTexts(context, root), ["Nakuru · Kenya · ADM1"]);
 });
 
-for (const { level, label } of [
-  { level: "state", label: "ADM1" },
-  { level: "county", label: "ADM2" },
-  { level: "country", label: "ADM0" },
-  { level: "city", label: "City" },
-  { level: "urban", label: "Urban area" },
+for (const { level, adm, label } of [
+  { level: "adm1", adm: 1, label: "ADM1" },
+  { level: "adm2", adm: 2, label: "ADM2" },
+  { level: "adm0", adm: 0, label: "ADM0" },
+  { level: "city", adm: null, label: "City" },
+  { level: "urban", adm: null, label: "Urban area" },
 ]) {
   test(`search results use the ${level} label`, async (context) => {
-    const root = await panelWithHits(context, [areaHit({ level })]);
+    const root = await panelWithHits(context, [areaHit({ level, adm })]);
 
     assert.deepEqual(await resultTexts(context, root), [`Nakuru · Kenya · ${label}`]);
   });
 }
 
 test("search results without a parent omit the empty separator", async (context) => {
-  const country = areaHit({ name: "Kenya", parent_name: null, level: "country" });
+  const country = areaHit({ name: "Kenya", parent_name: null, level: "adm0", adm: 0 });
   const root = await panelWithHits(context, [country]);
 
   assert.deepEqual(await resultTexts(context, root), ["Kenya · ADM0"]);
 });
 
 test("search results preserve an unfamiliar level", async (context) => {
-  const root = await panelWithHits(context, [areaHit({ level: "region" })]);
+  const root = await panelWithHits(context, [areaHit({ level: "region", adm: null })]);
 
   assert.deepEqual(await resultTexts(context, root), ["Nakuru · Kenya · region"]);
 });
@@ -77,9 +77,10 @@ test("the level dropdown shows official admin levels and preserves API values", 
     [...level.options].map((option) => [option.value, option.textContent]),
     [
       ["", "Any Level"],
-      ["country", "ADM0"],
-      ["state", "ADM1"],
-      ["county", "ADM2"],
+      ["adm0", "ADM0"],
+      ["adm1", "ADM1"],
+      ["adm2", "ADM2"],
+      ["adm3", "ADM3"],
       ["city", "City"],
       ["urban", "Urban area"],
     ],
@@ -117,7 +118,7 @@ test("search works before the layer list arrives", async (context) => {
     if (url === "/api/layers") return layersGate;
     if (url.startsWith("/api/areas/search?")) {
       searched.push(url);
-      return Response.json([areaHit()]);
+      return Response.json({ hits: [areaHit()], total: 1 });
     }
     if (url === "/api/areas/ovt%3ANAKURU") {
       return Response.json({ ...areaHit(), geometry: bboxFeature() });
@@ -239,7 +240,7 @@ test("build shows Starting build… before the POST resolves", async (context) =
       });
     }
     if (url.startsWith("/api/areas/search?")) {
-      return Response.json([areaHit()]);
+      return Response.json({ hits: [areaHit()], total: 1 });
     }
     if (url === "/api/areas/ovt%3ANAKURU") {
       return Response.json({
@@ -341,7 +342,9 @@ test("a finished build shows Preparing scene… until the scene reports back", a
         layers: [{ id: "terrain", title: "Terrain", time_varying: false, time: null }],
       });
     }
-    if (url.startsWith("/api/areas/search?")) return Response.json([areaHit()]);
+    if (url.startsWith("/api/areas/search?")) {
+      return Response.json({ hits: [areaHit()], total: 1 });
+    }
     if (url === "/api/areas/ovt%3ANAKURU") {
       return Response.json({ ...areaHit(), geometry: bboxFeature() });
     }
@@ -410,7 +413,9 @@ test("the picked outline survives Build until the scene hides it and returns whe
         layers: [{ id: "terrain", title: "Terrain", time_varying: false, time: null }],
       });
     }
-    if (url.startsWith("/api/areas/search?")) return Response.json([areaHit()]);
+    if (url.startsWith("/api/areas/search?")) {
+      return Response.json({ hits: [areaHit()], total: 1 });
+    }
     if (url === "/api/areas/ovt%3ANAKURU") {
       return Response.json({ ...areaHit(), geometry: bboxFeature() });
     }
@@ -521,7 +526,7 @@ test("repick clears a build and a stale 503 never overwrites a newer run", async
       });
     }
     if (url.startsWith("/api/areas/search?")) {
-      return Response.json([areaHit()]);
+      return Response.json({ hits: [areaHit()], total: 1 });
     }
     if (url === "/api/areas/ovt%3ANAKURU") {
       return Response.json({
@@ -651,7 +656,9 @@ async function assertDeferredSceneEntries(context: TestContext): Promise<void> {
     if (url === "/api/layers") {
       return Response.json({ request_step: "P1M", default: [], layers: [] });
     }
-    if (url.startsWith("/api/areas/search?")) return Response.json([areaHit()]);
+    if (url.startsWith("/api/areas/search?")) {
+      return Response.json({ hits: [areaHit()], total: 1 });
+    }
     if (url.startsWith("/api/areas/")) {
       return Response.json({ ...areaHit(), geometry: bboxFeature() });
     }
@@ -976,7 +983,7 @@ async function panelWithHits(context: TestContext, hits: AreaHit[]): Promise<HTM
       return Response.json({ request_step: "P1M", default: [], layers: [] });
     }
     assert.ok(url.startsWith("/api/areas/search?"), `Unexpected request: ${url}`);
-    return Response.json(hits);
+    return Response.json({ hits, total: hits.length });
   });
 
   const root = document.createElement("div");
@@ -1026,10 +1033,14 @@ function areaHit(overrides: Partial<AreaHit> = {}): AreaHit {
   return {
     id: "ovt:NAKURU",
     name: "Nakuru",
-    level: "state",
+    level: "adm1",
     kind: null,
     iso3: "KEN",
     parent_name: "Kenya",
+    adm: 1,
+    state_name: null,
+    country_name: null,
+    match: "name",
     bbox: [35, -1, 36, 1],
     cells: 1,
     ...overrides,

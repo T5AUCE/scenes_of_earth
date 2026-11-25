@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BUILD_REQUEST_TIMEOUT_MS, isSceneId, loadScene, searchUrl } from "./api.ts";
+import { BUILD_REQUEST_TIMEOUT_MS, isSceneId, loadScene, searchAreas, searchUrl } from "./api.ts";
+import type { AreaHit } from "./types.ts";
 
 const REVISION_LOOKUP_TIMEOUT_MS = 15 * 1000; // REVISION_TIMEOUT_SECS in soe/sources.py.
 
@@ -25,13 +26,53 @@ test("the build request waits longer than the backend revision lookup of 15 s", 
 });
 
 test("the search URL encodes the query and the level alike", () => {
-  assert.equal(searchUrl("Nairobi", ""), "/api/areas/search?q=Nairobi");
+  assert.equal(searchUrl("Nairobi", ""), "/api/areas/search?q=Nairobi&limit=20");
   assert.equal(
-    searchUrl("Côte d'Ivoire", "country"),
-    "/api/areas/search?q=C%C3%B4te+d%27Ivoire&level=country",
+    searchUrl("Côte d'Ivoire", "adm0"),
+    "/api/areas/search?q=C%C3%B4te+d%27Ivoire&level=adm0&limit=20",
   );
-  assert.equal(searchUrl("a", "x&y=1"), "/api/areas/search?q=a&level=x%26y%3D1");
+  assert.equal(searchUrl("a", "x&y=1"), "/api/areas/search?q=a&level=x%26y%3D1&limit=20");
 });
+
+test("the search URL pages past the first page with an offset", () => {
+  assert.equal(searchUrl("Brazil", "", 0), "/api/areas/search?q=Brazil&limit=20");
+  assert.equal(
+    searchUrl("Brazil", "adm2", 20),
+    "/api/areas/search?q=Brazil&level=adm2&limit=20&offset=20",
+  );
+});
+
+test("searchAreas returns the paged response behind the query", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.match(url, /offset=20/);
+    return Response.json({ hits: [searchHit()], total: 42 });
+  });
+
+  const response = await searchAreas("Brazil", "adm2", 20);
+
+  assert.equal(response.total, 42);
+  assert.deepEqual(response.hits, [searchHit()]);
+});
+
+function searchHit(overrides: Partial<AreaHit> = {}): AreaHit {
+  return {
+    id: "ovt:CAMPINAS",
+    name: "Campinas",
+    name_local: null,
+    level: "adm2",
+    kind: null,
+    iso3: "BRA",
+    parent_name: "São Paulo",
+    parent_name_local: null,
+    bbox: [-47.2, -23, -46.9, -22.8],
+    cells: 12,
+    adm: 2,
+    state_name: "São Paulo",
+    country_name: "Brazil",
+    match: "name",
+    ...overrides,
+  };
+}
 
 test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
   const locationDescriptor = Object.getOwnPropertyDescriptor(globalThis, "location");

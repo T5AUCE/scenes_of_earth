@@ -391,6 +391,355 @@ test("a blocked store keeps english results without throwing", async (context) =
   assert.deepEqual(await harness.showOptions(), ["Norway · Kenya · ADM1"]);
 });
 
+test("the level picker lists real ADM levels by depth", async (context) => {
+  await searchWithHits(context, [areaHit()], () => null);
+  const level = document.querySelectorAll("select")[0];
+
+  assert.ok(level);
+  assert.deepEqual(
+    [...level.options].map((option) => [option.value, option.textContent]),
+    [
+      ["", "Any Level"],
+      ["adm0", "ADM0"],
+      ["adm1", "ADM1"],
+      ["adm2", "ADM2"],
+      ["adm3", "ADM3"],
+      ["city", "City"],
+      ["urban", "Urban area"],
+    ],
+  );
+});
+
+test("the search sends the picked ADM level with a page limit", async (context) => {
+  const harness = await searchWithHits(context, [areaHit()], () => null);
+
+  harness.setLevel("adm2");
+  harness.typeQuery("Brazil");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  const last = harness.searches.at(-1) ?? "";
+  assert.match(last, /level=adm2/);
+  assert.match(last, /limit=20/);
+});
+
+test("search results chain the name through its parents to the ADM level", async (context) => {
+  const hits = [
+    areaHit({
+      name: "Campinas",
+      level: "adm2",
+      parent_name: "São Paulo",
+      adm: 2,
+      state_name: "São Paulo",
+      country_name: "Brazil",
+    }),
+  ];
+  const harness = await searchWithHits(context, hits, () => null);
+
+  assert.deepEqual(await harness.showOptions(), ["Campinas · São Paulo · Brazil · ADM2"]);
+});
+
+test("search results skip missing or repeated chain parts", async (context) => {
+  const hits = [
+    areaHit({
+      name: "Brazil",
+      level: "adm0",
+      parent_name: null,
+      adm: 0,
+      state_name: null,
+      country_name: "Brazil",
+    }),
+  ];
+  const harness = await searchWithHits(context, hits, () => null);
+
+  assert.deepEqual(await harness.showOptions(), ["Brazil · ADM0"]);
+});
+
+test("search results label City and Urban area without an ADM number", async (context) => {
+  const hits = [
+    areaHit({ name: "Nairobi", level: "city", adm: null }),
+    areaHit({
+      name: "Ruhr",
+      level: "urban",
+      parent_name: "Germany",
+      adm: null,
+      country_name: "Germany",
+    }),
+  ];
+  const harness = await searchWithHits(context, hits, () => null);
+
+  assert.deepEqual(await harness.showOptions(), [
+    "Nairobi · Kenya · City",
+    "Ruhr · Germany · Urban area",
+  ]);
+});
+
+test("a long list pages twenty at a time through Show more", async (context) => {
+  const all = Array.from({ length: 45 }, (_, index) =>
+    areaHit({ id: `ovt:HIT${index}`, name: `Hit ${index}` }),
+  );
+  const harness = await searchWithPagedHits(context, all, 45);
+
+  const first = await harness.showOptions();
+
+  assert.equal(first.length, 21);
+  assert.equal(first.at(-1), "Show 20 more");
+
+  harness.pressOption(20);
+  await flush();
+
+  const second = harness.shownTexts();
+
+  assert.equal(second.length, 41);
+  assert.equal(second[20], "Hit 20 · Kenya · ADM1");
+  assert.equal(second.at(-1), "Show 20 more");
+  assert.ok(harness.searches.at(-1)?.includes("offset=20"));
+
+  harness.pressOption(40);
+  await flush();
+
+  const third = harness.shownTexts();
+
+  assert.equal(third.length, 45);
+  assert.equal(third.at(-1), "Hit 44 · Kenya · ADM1");
+  assert.ok(!third.includes("Show 20 more"));
+});
+
+test("keyboard Enter on Show more loads the next page and keeps focus on it", async (context) => {
+  const all = Array.from({ length: 45 }, (_, index) =>
+    areaHit({ id: `ovt:HIT${index}`, name: `Hit ${index}` }),
+  );
+  const harness = await searchWithPagedHits(context, all, 45);
+
+  await harness.showOptions();
+
+  for (let press = 0; press < 21; press++) harness.pressKey("ArrowDown");
+
+  assert.equal(harness.activeId(), "area-results-more");
+
+  harness.pressKey("Enter");
+  await flush();
+
+  const shown = harness.shownTexts();
+
+  assert.equal(shown.length, 41);
+  assert.equal(shown.at(-1), "Show 20 more");
+  assert.equal(harness.activeId(), "area-results-more");
+});
+
+test("a stale search never replaces a newer list", async (context) => {
+  const slow = gate();
+  const harness = await searchWithHits(
+    context,
+    [],
+    () => null,
+    (url: string) => {
+      if (url.includes("Slow")) return slow.promise.then((response) => response.json());
+      return { hits: [areaHit({ name: "Fast" })], total: 1 };
+    },
+  );
+
+  harness.typeQuery("Slow");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+  harness.typeQuery("Fast");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["Fast · Kenya · ADM1"]);
+
+  slow.resolve(Response.json({ hits: [areaHit({ name: "Slow" })], total: 1 }));
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["Fast · Kenya · ADM1"]);
+});
+
+test("a stale page never appends after a newer search", async (context) => {
+  const page = gate();
+  const slowHits = Array.from({ length: 20 }, (_, index) =>
+    areaHit({ id: `ovt:SLOW${index}`, name: `Slow ${index}` }),
+  );
+  const harness = await searchWithHits(
+    context,
+    [],
+    () => null,
+    (url: string) => {
+      if (url.includes("offset")) return page.promise.then((response) => response.json());
+      if (url.includes("Fast")) return { hits: [areaHit({ name: "Fast" })], total: 1 };
+      return { hits: slowHits, total: 40 };
+    },
+  );
+
+  harness.typeQuery("Slow");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.equal(harness.shownTexts().at(-1), "Show 20 more");
+
+  harness.pressOption(20);
+  harness.typeQuery("Fast");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["Fast · Kenya · ADM1"]);
+
+  page.resolve(Response.json({ hits: slowHits, total: 40 }));
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["Fast · Kenya · ADM1"]);
+});
+
+test("a page arriving before the debounce fires never appends", async (context) => {
+  const page = gate();
+  const oldHits = Array.from({ length: 20 }, (_, index) =>
+    areaHit({ id: `ovt:OLD${index}`, name: `Old ${index}` }),
+  );
+  const harness = await searchWithHits(
+    context,
+    [],
+    () => null,
+    (url: string) => {
+      if (url.includes("offset")) return page.promise.then((response) => response.json());
+      if (url.includes("New")) return { hits: [areaHit({ name: "New" })], total: 1 };
+      return { hits: oldHits, total: 40 };
+    },
+  );
+
+  harness.typeQuery("Old");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.equal(harness.shownTexts().at(-1), "Show 20 more");
+
+  harness.pressOption(20);
+  harness.typeQuery("New");
+
+  page.resolve(Response.json({ hits: oldHits, total: 40 }));
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), []);
+
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["New · Kenya · ADM1"]);
+});
+
+test("a failed page keeps the loaded hits and offers a retry", async (context) => {
+  let failPages = true;
+  const all = Array.from({ length: 45 }, (_, index) =>
+    areaHit({ id: `ovt:HIT${index}`, name: `Hit ${index}` }),
+  );
+  const harness = await searchWithHits(
+    context,
+    [],
+    () => null,
+    (url: string) => {
+      if (url.includes("offset") && failPages) return Promise.reject(new Error("offline"));
+
+      const offset = Number(new URL(url, "http://localhost").searchParams.get("offset") ?? 0);
+
+      return { hits: all.slice(offset, offset + 20), total: 45 };
+    },
+  );
+
+  harness.typeQuery("Old");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  harness.pressOption(20);
+  await flush();
+
+  const shown = harness.shownTexts();
+
+  assert.equal(shown.length, 21);
+  assert.equal(shown[0], "Hit 0 · Kenya · ADM1");
+  assert.equal(shown.at(-1), "Show 20 more (load failed, try again)");
+  assert.equal(harness.activeId(), null);
+
+  failPages = false;
+  harness.pressOption(20);
+  await flush();
+
+  const retried = harness.shownTexts();
+
+  assert.equal(retried.length, 41);
+  assert.equal(retried[20], "Hit 20 · Kenya · ADM1");
+  assert.equal(retried.at(-1), "Show 20 more");
+});
+
+test("a stale page failure never touches a newer list", async (context) => {
+  let rejectPage!: (error: Error) => void;
+  const pageFailure = new Promise<unknown>((_resolve, reject) => {
+    rejectPage = reject;
+  });
+  const oldHits = Array.from({ length: 20 }, (_, index) =>
+    areaHit({ id: `ovt:OLD${index}`, name: `Old ${index}` }),
+  );
+  const harness = await searchWithHits(
+    context,
+    [],
+    () => null,
+    (url: string) => {
+      if (url.includes("offset")) return pageFailure;
+      if (url.includes("New")) return { hits: [areaHit({ name: "New" })], total: 1 };
+      return { hits: oldHits, total: 40 };
+    },
+  );
+
+  harness.typeQuery("Old");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.equal(harness.shownTexts().at(-1), "Show 20 more");
+
+  harness.pressOption(20);
+  harness.typeQuery("New");
+  context.mock.timers.tick(SEARCH_DEBOUNCE_MS);
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["New · Kenya · ADM1"]);
+
+  rejectPage(new Error("offline"));
+  await flush();
+
+  assert.deepEqual(harness.shownTexts(), ["New · Kenya · ADM1"]);
+});
+
+test("paging stops at two hundred hits", async (context) => {
+  const all = Array.from({ length: 1000 }, (_, index) =>
+    areaHit({ id: `ovt:HIT${index}`, name: `Hit ${index}` }),
+  );
+  const harness = await searchWithPagedHits(context, all, 1000);
+
+  await harness.showOptions();
+
+  for (let page = 1; page < 10; page++) {
+    harness.pressOption(harness.shownTexts().length - 1);
+    await flush();
+  }
+
+  const shown = harness.shownTexts();
+
+  assert.equal(shown.length, 200);
+  assert.ok(!shown.includes("Show 20 more"));
+  assert.equal(harness.searches.length, 10);
+  assert.ok(harness.searches.at(-1)?.includes("offset=180"));
+});
+
+async function searchWithPagedHits(context: TestContext, all: AreaHit[], total: number) {
+  return searchWithHits(
+    context,
+    [],
+    () => null,
+    (url: string) => {
+      const offset = Number(new URL(url, "http://localhost").searchParams.get("offset") ?? 0);
+
+      return { hits: all.slice(offset, offset + 20), total };
+    },
+  );
+}
+
 function usePreferenceStorage(context: TestContext, initial: string | null, failing = false) {
   const items = new Map<string, string>();
   if (initial !== null) items.set("soe.name-preference.v1", initial);
@@ -428,11 +777,16 @@ async function searchWithHits(
   context: TestContext,
   hits: AreaHit[],
   areaResponse: (url: string) => Promise<Response> | null,
+  searchImpl: (url: string) => unknown = () => ({ hits, total: hits.length }),
 ): Promise<{
   sources: unknown[];
   notices: string[];
   chosenText(): string | null;
   pick(index: number): Promise<void>;
+  pressOption(index: number): void;
+  pressKey(key: string): void;
+  activeId(): string | null;
+  setLevel(value: string): void;
   hasOutline(): boolean;
   hideOutline(): void;
   showOutline(): void;
@@ -452,7 +806,7 @@ async function searchWithHits(
   context.mock.method(globalThis, "fetch", async (url: string) => {
     if (url.startsWith("/api/areas/search?")) {
       searched.push(url);
-      return Response.json(hits);
+      return Response.json(await searchImpl(url));
     }
 
     const pending = areaResponse(url);
@@ -529,7 +883,11 @@ async function searchWithHits(
 
   const pick = async (index: number) => {
     await triggerSearch();
+    pressOption(index);
+    await flush();
+  };
 
+  const pressOption = (index: number) => {
     const options = queryOptions();
 
     assert.ok(options[index]);
@@ -537,7 +895,32 @@ async function searchWithHits(
     options[index].dispatchEvent(
       new window.Event("mousedown", { bubbles: true, cancelable: true }),
     );
-    await flush();
+  };
+
+  const pressKey = (key: string) => {
+    const box = document.querySelector<HTMLInputElement>("[role=combobox]");
+
+    assert.ok(box);
+
+    box.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+    );
+  };
+
+  const activeId = () =>
+    document
+      .querySelector<HTMLInputElement>("[role=combobox]")
+      ?.getAttribute("aria-activedescendant") ?? null;
+
+  const setLevel = (value: string) => {
+    const selects = document.querySelectorAll("select");
+    const level = selects[0];
+
+    assert.ok(level);
+
+    level.value = value;
+    const view = level.ownerDocument.defaultView!;
+    level.dispatchEvent(new view.Event("change"));
   };
 
   const clearSearch = () => {
@@ -554,6 +937,10 @@ async function searchWithHits(
     notices,
     chosenText: () => chosen.textContent,
     pick,
+    pressOption,
+    pressKey,
+    activeId,
+    setLevel,
     hasOutline: () => outlineLayers.has("soe-picked-area"),
     hideOutline: () => controls.hideOutline(),
     showOutline: () => controls.showOutline(),
@@ -626,13 +1013,17 @@ function areaHit(overrides: Partial<AreaHit> = {}): AreaHit {
     id: "ovt:NAKURU",
     name: "Nakuru",
     name_local: null,
-    level: "state",
+    level: "adm1",
     kind: null,
     iso3: "KEN",
     parent_name: "Kenya",
     parent_name_local: null,
     bbox: [35, -1, 36, 1],
     cells: 1,
+    adm: 1,
+    state_name: null,
+    country_name: null,
+    match: "name",
     ...overrides,
   };
 }
