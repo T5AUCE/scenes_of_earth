@@ -25,6 +25,9 @@ const DISPUTED_DASH_PATTERN = [0.5, 1];
 
 const DISPUTED_FLAG = 1;
 
+/** Longest line piece, leaving room since sharp corners can exceed ten vertices per point. */
+export const MAX_BORDER_LINE_POINTS = 2000;
+
 type Position = number[];
 type Ring = Position[];
 
@@ -67,7 +70,9 @@ export function borderLines(feature: AreaFeature, shift: number): BorderLines {
 
   const joined = joinClosingRuns([...slices, ...coastStretches(slices, rings)], rings);
 
-  const features: BorderLines["features"] = joined.map((slice) => ({
+  const pieces = splitLongLines(joined);
+
+  const features: BorderLines["features"] = pieces.map((slice) => ({
     type: "Feature",
     properties: { disputed: slice.disputed },
     geometry: { type: "LineString", coordinates: shiftLongitudes(slice.vertices, shift) as Ring },
@@ -164,6 +169,32 @@ function joinClosingRuns(slices: SlicedRun[], rings: Ring[]): SlicedRun[] {
   return joined;
 }
 
+/** Share end points between neighbouring pieces, so the split line still draws without gaps. */
+function splitLongLines(slices: SlicedRun[]): SlicedRun[] {
+  const pieces: SlicedRun[] = [];
+
+  for (const slice of slices) {
+    if (slice.vertices.length <= MAX_BORDER_LINE_POINTS) {
+      pieces.push(slice);
+      continue;
+    }
+
+    let start = 0;
+    while (start < slice.vertices.length - 1) {
+      const end = Math.min(start + MAX_BORDER_LINE_POINTS - 1, slice.vertices.length - 1);
+      pieces.push({
+        ...slice,
+        first: slice.first + start,
+        last: slice.first + end,
+        vertices: slice.vertices.slice(start, end + 1),
+      });
+      start = end;
+    }
+  }
+
+  return pieces;
+}
+
 /**
  * Add the solid and disputed border lines drawn from the runs, below beforeId. Runs of one
  * kind that meet at a ring's closing vertex arrive joined into one line, so the round join
@@ -198,7 +229,7 @@ function borderLayer(id: string, filter: unknown[], paint: Record<string, unknow
     type: "line",
     source: BORDER_SOURCE_ID,
     filter,
-    layout: { "line-join": "round" },
+    layout: { "line-join": "round", "line-cap": "round" },
     paint,
   } as Parameters<MapLibreMap["addLayer"]>[0];
 }

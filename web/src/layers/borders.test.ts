@@ -13,6 +13,7 @@ import {
   BORDER_SOURCE_ID,
   borderLines,
   bordersMounted,
+  MAX_BORDER_LINE_POINTS,
   removeBorders,
 } from "./borders.ts";
 
@@ -286,6 +287,58 @@ test("the mount check follows the lines and removal drops the source too", () =>
   assert.deepEqual(map.order, ["background", "outline"]);
   assert.equal(map.sources.size, 0);
 });
+
+test("a line longer than the cap splits into pieces sharing end points", () => {
+  const ring = longRing(MAX_BORDER_LINE_POINTS * 2 + 1);
+  const lines = borderLines(longFeature(ring), 0);
+
+  assert.equal(lines.features.length, 3);
+  for (const feature of lines.features) {
+    assert.ok(feature.geometry.coordinates.length <= MAX_BORDER_LINE_POINTS);
+    assert.equal(feature.properties.disputed, 0);
+  }
+
+  for (const [index, feature] of lines.features.entries()) {
+    if (index === 0) continue;
+
+    const previous = lines.features[index - 1].geometry.coordinates;
+    assert.deepEqual(feature.geometry.coordinates[0], previous[previous.length - 1]);
+  }
+
+  const stitched = lines.features.flatMap((feature, index) =>
+    index === 0 ? feature.geometry.coordinates : feature.geometry.coordinates.slice(1),
+  );
+  assert.deepEqual(stitched, ring);
+});
+
+test("a line at the cap stays whole", () => {
+  const ring = longRing(MAX_BORDER_LINE_POINTS);
+  const lines = borderLines(longFeature(ring), 0);
+
+  assert.equal(lines.features.length, 1);
+  assert.deepEqual(lines.features[0].geometry.coordinates, ring);
+});
+
+test("both border layers join and cap lines round", () => {
+  const map = makeMap();
+
+  addBorders(map as never, borderLines(landFeature([]), 0), OUTLINE, "outline");
+
+  for (const id of [BORDER_LINE_ID, BORDER_DISPUTED_ID]) {
+    assert.deepEqual(map.specs.get(id)!.layout, { "line-join": "round", "line-cap": "round" });
+  }
+});
+
+function longFeature(ring: number[][]): AreaFeature {
+  return { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [ring] } };
+}
+
+function longRing(pointCount: number): number[][] {
+  const ring = Array.from({ length: pointCount - 1 }, (_, index) => [index, 0]);
+  ring.push([0, 0]);
+
+  return ring;
+}
 
 function landFeature(runs: number[][] | undefined): AreaFeature {
   return {
