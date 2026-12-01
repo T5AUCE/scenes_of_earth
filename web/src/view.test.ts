@@ -158,7 +158,9 @@ const hooks = registerHooks({
       return { url: `data:text/javascript,${stub}`, shortCircuit: true };
     }
     if (specifier === "./data") {
-      const stub = "export const openStore = async () => ({});";
+      const stub =
+        "export const openStore = async () => ({});"
+        + "export const createPieceOpener = () => async () => ({});";
       return { url: `data:text/javascript,${stub}`, shortCircuit: true };
     }
     if (specifier === "./map") {

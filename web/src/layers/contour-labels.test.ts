@@ -519,7 +519,7 @@ function snappedOpacityAt(expression: unknown, atMs: number): number {
 function layerContext(map: FakeMap): LayerContext {
   return {
     map: map as unknown as MapLibreMap,
-    store: Promise.resolve({} as never),
+    openPiece: async () => ({}) as never,
     layer: {
       id: "terrain",
       title: "Terrain",

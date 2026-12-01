@@ -26,11 +26,13 @@ interface RangeGroup {
 /**
  * Lets the byte ranges asked for one shard in the same tick travel in one covering request, which
  * matters because every request costs a round trip and a bill. Reads that are not byte ranges
- * pass through unchanged.
+ * pass through unchanged. The base URL, when given, is put before a key in the failure log so the
+ * log names the piece.
  */
 export function mergingStore(
   fetching: zarr.AsyncReadable,
   maxBytes = REQUEST_MAX_BYTES,
+  baseUrl = "",
 ): zarr.AsyncReadable {
   const getRange = fetching.getRange!.bind(fetching);
   const waiting = new Map<string, WantedRange[]>();
@@ -39,7 +41,7 @@ export function mergingStore(
     const wanted = waiting.get(key)!;
     waiting.delete(key);
     for (const group of groupRanges(wanted, maxBytes)) {
-      void fetchGroup(getRange, key, group, options);
+      void fetchGroup(getRange, key, group, options, baseUrl);
     }
   };
 
@@ -52,12 +54,12 @@ export function mergingStore(
         return bytes;
       } catch (error) {
         noteFailedFetch();
-        logFailedStoreRead(key, "zarr metadata", startedMs, error);
+        logFailedStoreRead(baseUrl + key, "zarr metadata", startedMs, error);
         throw error;
       }
     },
     getRange(key, range, options) {
-      if (!("offset" in range)) return fetchSuffix(getRange, key, range, options);
+      if (!("offset" in range)) return fetchSuffix(getRange, key, range, options, baseUrl);
 
       return new Promise((resolve, reject) => {
         const wanted = { offset: range.offset, length: range.length, resolve, reject };
@@ -101,6 +103,7 @@ async function fetchGroup(
   key: zarr.AbsolutePath,
   group: RangeGroup,
   options: FetchOptions,
+  baseUrl: string,
 ) {
   const length = group.end - group.start;
   const startedMs = performance.now();
@@ -115,7 +118,7 @@ async function fetchGroup(
     }
   } catch (error) {
     noteFailedFetch();
-    logFailedStoreRead(key, "zarr range", startedMs, error);
+    logFailedStoreRead(baseUrl + key, "zarr range", startedMs, error);
     group.wanted.forEach((range) => range.reject(error));
   }
 }
@@ -125,6 +128,7 @@ async function fetchSuffix(
   key: zarr.AbsolutePath,
   range: Extract<zarr.RangeQuery, { suffixLength: number }>,
   options: FetchOptions,
+  baseUrl: string,
 ): Promise<Uint8Array | undefined> {
   const startedMs = performance.now();
   try {
@@ -133,7 +137,7 @@ async function fetchSuffix(
     return bytes;
   } catch (error) {
     noteFailedFetch();
-    logFailedStoreRead(key, "zarr range", startedMs, error);
+    logFailedStoreRead(baseUrl + key, "zarr range", startedMs, error);
     throw error;
   }
 }
@@ -155,7 +159,7 @@ export function resetFetchStats(): void {
   fetchStats.bytes = 0;
 }
 
-// The wrapper lacks the store base URL, so the key is logged as the failing address.
+// Without a base URL the key alone is logged as the failing address.
 function logFailedStoreRead(key: string, phase: string, startedMs: number, error: unknown) {
   const failure = error as Error & { status?: unknown };
   // Cancellation follows a newer request, so it never counts as a failed read.

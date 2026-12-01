@@ -26,6 +26,7 @@ function mockModule(specifier: string) {
     case "../data":
       return `
         export const arrayDoc = () => ({ path: "value" });
+        export const chunkSpans = () => [];
         export const decode = () => null;
         export const decodeInSlices = async (raw) => raw;
         export const isCancel = (error) => error?.name === "AbortError";
@@ -968,12 +969,13 @@ function mountWithEncodings(steps: number[][], encodings: string[], end = "2026-
     units: "mm",
     grid: { bbox: [0, 0, 2, 2], nx: 2, ny: 2, res: 1 },
     style: { palette: "ink-blue", stops: [0, 10], encodings },
-    time: { step: "P1M", values: TIMES, end, method: null },
+    time: { step: "P1M", values: TIMES, end, method: null, chunks: [] },
+    data: { href: "piece" },
     arrays: {},
   } as unknown as LayerDoc;
   const view = createSeriesView({
     map: { setPaintProperty() {}, addLayer() {}, getZoom: () => 3, getPixelRatio: () => 1 },
-    store: Promise.resolve({}),
+    openPiece: async () => ({}),
     layer,
     shift: 0,
     slots: {},

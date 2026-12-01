@@ -1,13 +1,5 @@
 /** Draw field time series as colour fills or fallback marks with shared cached values. */
-import {
-  arrayDoc,
-  decodeInSlices,
-  isCancel,
-  readArray,
-  readMask,
-  readSteps,
-  type Store,
-} from "../data";
+import { isCancel, readMask } from "../data";
 import {
   defaultInk,
   defaultPalette as layerDefaultPalette,
@@ -52,13 +44,11 @@ import {
   rgbCss,
   type GradientStop,
 } from "../render/palettes";
-import { createStepReader, type StepReader } from "../step-reader";
 import { latestOnly, stepAt } from "../timeline";
 import type {
   InkMenu,
   LayerContext,
   LayerControl,
-  LayerDoc,
   LayerMenu,
   LayerView,
   TimeDoc,
@@ -68,14 +58,12 @@ import { displayStops, displayUnitFor, isUnitFor, unitOptions } from "../units";
 import { type Draw, layerDraws } from "./allocate";
 import { ImageCrossfade } from "./crossfade";
 import { MarksFade, type MarksState } from "./field-marks-fade";
+import { fieldReader } from "./field-reader";
 import { createIsolineOverlay, type IsolineOverlay } from "./isolines";
 import { FALLBACK_PALETTE_NOTE } from "./layer-menu";
 
 const SERIES_OPACITY = 0.8;
 const SMOOTH_NOTE = "for display; values are per cell";
-
-// Layers read by the blend share their cached steps with the layer's own view.
-const readers = new WeakMap<Promise<Store>, Map<string, StepReader>>();
 
 /** Render a field time series with cached steps and a fitted colour legend. */
 export function createSeriesView(context: LayerContext): LayerView {
@@ -134,7 +122,7 @@ class FieldView implements LayerView {
   constructor(context: LayerContext) {
     this.context = context;
 
-    const { map, store, layer, shift, slots, display } = context;
+    const { map, openPiece, layer, shift, slots, display } = context;
     const { palette: defaultPalette, stops: fittedStops } = layer.style;
     if (!defaultPalette || !fittedStops || !layer.time) {
       throw new Error(`Layer "${layer.id}" needs a palette, stops and a time axis`);
@@ -174,14 +162,16 @@ class FieldView implements LayerView {
       : null;
     // A failed static mask read drops the hatch without preventing dots from drawing.
     this.mask = this.marks
-      ? store.then((opened) => readMask(opened, layer)).catch(() => null)
+      ? openPiece(layer.data.href)
+          .then((opened) => readMask(opened, layer))
+          .catch(() => null)
       : null;
     this.isolines =
       fallback === "isolines" ? createIsolineOverlay(context, inkPaint(this.ink)) : null;
     this.isolines?.setVisible(false);
 
     this.table = sampleTable(layer.grid, maxTextureSize(map), { preserveCoverage: true });
-    this.readStep = fieldReader(layer, store);
+    this.readStep = fieldReader(layer, openPiece);
     this.drawLatestStep = latestOnly((step: number) => this.drawStep(step));
 
     this.dotsZoomWatch = createZoomWatch(map, () => this.repaintDotSwatches());
@@ -896,37 +886,6 @@ class FieldView implements LayerView {
     removeLayerAndSource(this.context.map, this.marksId);
     this.isolines?.destroy();
   }
-}
-
-/** Read decoded steps from a cache shared by every renderer of the layer. */
-export function fieldReader(layer: LayerDoc, store: Promise<Store>): StepReader {
-  const byLayer = readers.get(store) ?? new Map<string, StepReader>();
-  readers.set(store, byLayer);
-
-  const existing = byLayer.get(layer.id);
-  if (existing) return existing;
-
-  const valueArray = arrayDoc(layer, "value");
-  const reader = createStepReader(
-    layer.grid,
-    async (step) => {
-      const raw = await readArray(await store, valueArray.path, [step, null, null]);
-      return decodeInSlices(raw, valueArray);
-    },
-    async (first, count) => {
-      const steps = await readSteps(await store, valueArray.path, first, count);
-      const decoded: Float32Array[] = [];
-
-      for (const raw of steps) {
-        decoded.push(await decodeInSlices(raw, valueArray));
-      }
-
-      return decoded;
-    },
-  );
-  byLayer.set(layer.id, reader);
-
-  return reader;
 }
 
 /** Wait a frame so the preparing note paints before heavy work continues. */

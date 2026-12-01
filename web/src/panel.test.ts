@@ -354,9 +354,9 @@ test("a finished build shows Preparing scene… until the scene reports back", a
 
     return Response.json({
       id: "s",
-      version: "1.0",
+      version: "2.0",
       area: { geometry_href: "area.geojson" },
-      data: { href: "data.zarr" },
+      data: { format: "zarr" },
       layers: [],
     });
   });
@@ -425,9 +425,9 @@ test("the picked outline survives Build until the scene hides it and returns whe
 
     return Response.json({
       id: "s",
-      version: "1.0",
+      version: "2.0",
       area: { geometry_href: "area.geojson" },
-      data: { href: "data.zarr" },
+      data: { format: "zarr" },
       layers: [],
     });
   });
@@ -673,9 +673,9 @@ async function assertDeferredSceneEntries(context: TestContext): Promise<void> {
 
     return Response.json({
       id: url.split("/").at(-1),
-      version: "1.0",
+      version: "2.0",
       area: { geometry_href: "area.geojson" },
-      data: { href: "data.zarr" },
+      data: { format: "zarr" },
       layers: [],
     });
   });
@@ -750,9 +750,9 @@ async function assertSceneEntryHooks(context: TestContext): Promise<void> {
 
     return Response.json({
       id: "s",
-      version: "1.0",
+      version: "2.0",
       area: { geometry_href: "area.geojson" },
-      data: { href: "data.zarr" },
+      data: { format: "zarr" },
       layers: [],
     });
   });

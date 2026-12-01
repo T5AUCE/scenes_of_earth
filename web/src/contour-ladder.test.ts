@@ -679,7 +679,7 @@ test("flat and capped contour styles validate when several tiers enter together"
 function layerContext(map: TestMap, stats: TerrainStats = FIJI): LayerContext {
   return {
     map: map as unknown as MapLibreMap,
-    store: Promise.resolve({} as never),
+    openPiece: async () => ({}) as never,
     layer: {
       id: "terrain",
       title: "Terrain",

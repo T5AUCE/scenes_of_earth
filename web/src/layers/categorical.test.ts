@@ -852,12 +852,13 @@ function createViewHarness(
 
   const context = {
     map,
-    store: Promise.resolve({}),
+    openPiece: async () => ({}),
     layer: {
       id: layerId,
       title: "Cover",
       style: { kind: "categorical", palette: "painted", classes },
       arrays: { value: { path: "value" } },
+      data: { href: "piece" },
       grid: { bbox: [36, -2, 37, -1], nx: 2, ny: 2, res: 0.5 },
     },
     slots: { fill: "outline", shade: "outline", marks: "outline", lines: "outline", ...slots },

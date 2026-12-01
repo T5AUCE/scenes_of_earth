@@ -4,7 +4,7 @@
 import type {} from "geojson";
 import type { Map as MapLibreMap } from "maplibre-gl";
 
-import type { Store } from "./data";
+import type { OpenPiece } from "./data";
 import type { Draw } from "./layers/allocate";
 import type { Coordinates } from "./render/mercator";
 
@@ -68,7 +68,7 @@ export interface SceneStatus {
   bundle_url: string | null;
 }
 
-/** A layer's stored grid, as scene.json describes it. */
+/** A layer's stored grid, as the scene manifest describes it. */
 export interface GridDoc {
   bbox: Bbox;
   res: number; // degrees
@@ -76,7 +76,7 @@ export interface GridDoc {
   ny: number;
 }
 
-/** Storage and decoding metadata for one array role in scene.json. */
+/** Storage and decoding metadata for one array role in the scene manifest. */
 export interface ArrayDoc {
   path: string;
   dtype: string;
@@ -85,12 +85,21 @@ export interface ArrayDoc {
   fill: number | null;
 }
 
+/** The steps of a series that one chunk piece holds, which usually are one calendar year. */
+export interface ChunkDoc {
+  href: string; // the chunk piece's store
+  first: number; // index in the series' requested steps of the chunk's first step
+  count: number; // requested steps in the chunk
+  offset: number; // index of the first requested step in the chunk's own time axis
+}
+
 /** A layer's available period starts and exclusive end, as ISO dates. */
 export interface TimeDoc {
   step: string; // ISO 8601 duration, e.g. P1M
   values: string[]; // "YYYY-MM-DD" period starts
   end: string; // "YYYY-MM-DD", the day after the last period
   method: string | null; // period summary method (sum, mean, point or max)
+  chunks?: ChunkDoc[]; // the pieces that hold the steps, in order
 }
 
 /** The requested range of a scene, as ISO dates. */
@@ -199,8 +208,11 @@ export interface LayerDoc {
   };
   grid: GridDoc;
   mask: { path: string; cells_inside: number };
+  /** The piece with the mask and the cell coordinates, and with every array of a static layer. */
+  data: { href: string };
   time: TimeDoc | null; // presence marks a series, so no time_varying flag is needed here
-  arrays: Record<string, ArrayDoc>; // by role, e.g. value or source; empty for tiled terrain
+  /** By role, e.g. value or source; a series' arrays sit in each of its chunk pieces. */
+  arrays: Record<string, ArrayDoc>; // empty for tiled terrain
   tiles?: TerrainTiles;
   stats?: TerrainStats | Record<string, number | number[]>;
   area_series?: AreaSeriesDoc; // required on time-varying continuous layers
@@ -214,7 +226,7 @@ export interface AreaFeature {
   geometry: { type: string; coordinates: Coordinates };
 }
 
-/** The scene.json fields the frontend consumes. */
+/** The scene manifest fields the frontend consumes. */
 export interface Scene {
   version: string;
   id: string;
@@ -230,7 +242,7 @@ export interface Scene {
   };
   period: Period | null; // null for a scene without time-varying layers
   layers: LayerDoc[];
-  data: { href: string };
+  data: { format: string };
   notices: { limits: string[] };
   credits: {
     lines: string[];
@@ -293,7 +305,8 @@ export interface DrawSlots {
 /** What a layer renderer gets to draw one layer. */
 export interface LayerContext {
   map: MapLibreMap;
-  store: Promise<Store>;
+  /** Opens the store of a piece by its href. */
+  openPiece: OpenPiece;
   layer: LayerDoc;
   shift: number; // longitude offset of the scene's world copy, the same for all its layers
   slots: DrawSlots;

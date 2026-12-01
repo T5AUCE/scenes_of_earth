@@ -367,9 +367,9 @@ class CategoricalView implements LayerView {
 
   private async load() {
     const signal = this.loadAbort.signal;
-    const { layer, store } = this.context;
+    const { layer, openPiece } = this.context;
     const valueArray = arrayDoc(layer, "value");
-    const opened = await store;
+    const opened = await openPiece(layer.data.href);
     const raw = await readArray(opened, valueArray.path, [null, null]);
 
     if (!this.alive || signal.aborted) return;

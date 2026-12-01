@@ -2024,7 +2024,7 @@ test("a throwing renderer keeps charts while the working layer keeps colour", as
     id: "test",
     layers: [rain, temp],
     area: { bbox: [0, -1, 1, 1], geometry_href: "area.geojson" },
-    data: { href: "data.zarr" },
+    data: { format: "zarr" },
     period: { start: "2020-01-01", end: "2020-03-01", step: "P1M" },
   } as unknown as Scene;
 
@@ -2105,7 +2105,7 @@ test("a throwing geology mount keeps others mounted while the view adds no water
     id: "test",
     layers: [rain, geology],
     area: { bbox: [0, -1, 1, 1], geometry_href: "area.geojson" },
-    data: { href: "data.zarr" },
+    data: { format: "zarr" },
     period: { start: "2020-01-01", end: "2020-03-01", step: "P1M" },
   } as unknown as Scene;
 
@@ -4236,7 +4236,9 @@ async function importViewWithStubs(registryStub: string) {
         }
         if (specifier === "./data") {
           return {
-            url: "data:text/javascript,export const openStore=async()=>({});",
+            url:
+              "data:text/javascript,export const openStore=async()=>({});"
+              + "export const createPieceOpener=()=>async()=>({});",
             shortCircuit: true,
           };
         }

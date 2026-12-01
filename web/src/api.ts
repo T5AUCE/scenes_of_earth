@@ -9,7 +9,9 @@ import type {
   SceneStatus,
 } from "./types";
 
-const SCENE_VERSION = "1.0";
+const SCENE_VERSION = "2.0";
+const V1_MANIFEST_FILE = "scene.json";
+const MANIFEST_FILE = "scene.v2.json";
 const SCENE_ID_CHARS = 20; // Must match ID_CHARS in soe/scene_request.py.
 const SCENE_ID_PATTERN = new RegExp(`^[0-9a-f]{${SCENE_ID_CHARS}}$`);
 
@@ -82,9 +84,17 @@ export const postScene = (body: SceneRequest) =>
     BUILD_REQUEST_TIMEOUT_MS,
   );
 
-/** Hrefs resolve against the bundle URL so the same code works for /scenes/ now and R2 later. */
+/**
+ * Loads a scene's manifest. The API still names the older scene.json as the bundle URL, so its
+ * sibling manifest is read instead. Hrefs resolve against the manifest URL so the same code works
+ * for /scenes/ now and R2 later.
+ */
 export async function loadScene(bundleUrl: string): Promise<Scene> {
   const base = new URL(bundleUrl, location.href);
+  if (base.pathname.endsWith(`/${V1_MANIFEST_FILE}`)) {
+    base.pathname = base.pathname.slice(0, -V1_MANIFEST_FILE.length) + MANIFEST_FILE;
+  }
+
   const scene = await request<Scene>(base.href);
   if (scene.version !== SCENE_VERSION) {
     throw new Error(
@@ -93,9 +103,12 @@ export async function loadScene(bundleUrl: string): Promise<Scene> {
   }
 
   scene.area.geometry_href = new URL(scene.area.geometry_href, base).href;
-  scene.data.href = new URL(scene.data.href, base).href;
 
   for (const layer of scene.layers) {
+    layer.data.href = new URL(layer.data.href, base).href;
+
+    for (const chunk of layer.time?.chunks ?? []) chunk.href = new URL(chunk.href, base).href;
+
     if (layer.tiles) layer.tiles.url = resolveTileUrl(layer.tiles.url, base);
   }
 
@@ -141,6 +154,7 @@ async function request<T>(
 // The log names the bundle file so the next failure trace shows which request failed.
 function phaseForUrl(url: string) {
   if (url.includes("area.geojson")) return "area.geojson";
+  if (url.includes("scene.v2.json")) return "scene.v2.json";
   if (url.includes("scene.json")) return "scene.json";
   return "json";
 }

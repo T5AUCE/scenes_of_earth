@@ -56,7 +56,7 @@ function mockModule(specifier: string) {
           (globalThis.warmedIds ??= []).push("warmed");
         };
       `;
-    case "./field":
+    case "./field-reader":
       return `
         export const fieldReader = () => ({
           prime: () => {},
@@ -136,7 +136,7 @@ test("a queued missing-step note stays hidden once the blend is switched off", a
     ],
     {
       map: { setPaintProperty() {} },
-      store: Promise.resolve({}),
+      openPiece: async () => ({}),
       shift: 0,
       slots: {},
       report: () => assert.fail("no read should fail"),
@@ -167,7 +167,7 @@ test("prepare decodes both halves without drawing", async () => {
     ],
     {
       map: { setPaintProperty() {} },
-      store: Promise.resolve({}),
+      openPiece: async () => ({}),
       shift: 0,
       slots: {},
       report: () => assert.fail("no read should fail"),
@@ -196,7 +196,7 @@ test("prepare outside both axes reads nothing", async () => {
     ],
     {
       map: { setPaintProperty() {} },
-      store: Promise.resolve({}),
+      openPiece: async () => ({}),
       shift: 0,
       slots: {},
       report: () => {},
@@ -227,7 +227,7 @@ test("the blend legend converts stops and units to the chosen display units", ()
   } as unknown as LayerDoc;
   createBlendView([rain, temperature], {
     map: { setPaintProperty() {} },
-    store: Promise.resolve({}),
+    openPiece: async () => ({}),
     shift: 0,
     slots: {},
     report: () => {},
@@ -271,7 +271,7 @@ test("switching display units keeps the painted colours while the legend follows
   const displayUnits: Record<string, string> = { rain: "mm/month", temperature: "°C" };
   const view = createBlendView([rain, temperature], {
     map: { setPaintProperty() {} },
-    store: Promise.resolve({}),
+    openPiece: async () => ({}),
     shift: 0,
     slots: {},
     report: () => {},
@@ -561,7 +561,7 @@ function mountFadingBlend(
     ],
     {
       map: { setPaintProperty() {} },
-      store: Promise.resolve({}),
+      openPiece: async () => ({}),
       shift: 0,
       slots: {},
       report: (error: unknown) => reports.push(error),

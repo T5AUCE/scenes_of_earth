@@ -83,7 +83,7 @@ function searchHit(overrides: Partial<AreaHit> = {}): AreaHit {
   };
 }
 
-test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
+test("loadScene reads the 2.0 manifest, resolves piece hrefs and rejects format 1.0", async (context) => {
   const locationDescriptor = Object.getOwnPropertyDescriptor(globalThis, "location");
   Object.defineProperty(globalThis, "location", {
     configurable: true,
@@ -130,9 +130,9 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
     reference_values: [{ id: "sea_level", value: 0 }],
   };
   const scene = {
-    version: "1.0",
-    area: { geometry_href: "area.geojson" },
-    data: { href: "data.zarr" },
+    version: "2.0",
+    area: { geometry_href: "../pieces/area1/area.geojson" },
+    data: { format: "zarr" },
     credits: {
       lines: ["contains modified Copernicus information"],
       disclaimers: [],
@@ -141,14 +141,30 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
     },
     layers: [
       {
-        time: { values: ["2015-01-01", "2015-02-01", "2015-03-01", "2015-04-01"] },
+        data: { href: "../pieces/grid1/data.zarr" },
+        time: {
+          values: ["2015-01-01", "2015-02-01", "2015-03-01", "2015-04-01"],
+          chunks: [
+            { href: "../pieces/chunk2014/data.zarr", first: 0, count: 2, offset: 10 },
+            { href: "../pieces/chunk2015/data.zarr", first: 2, count: 2, offset: 0 },
+          ],
+        },
         area_series: seriesWithFallback,
         fallback_sources: fallbackSources,
         tiles: { url: "../../terrain/v1/{z}/{x}/{y}.webp" },
       },
-      { distribution, tiles: { url: "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp" } },
-      { time: { values: ["2015-01-01", "2015-02-01"] }, area_series: seriesWithoutFallback },
       {
+        data: { href: "../pieces/terrain1/data.zarr" },
+        distribution,
+        tiles: { url: "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp" },
+      },
+      {
+        data: { href: "../pieces/grid2/data.zarr" },
+        time: { values: ["2015-01-01", "2015-02-01"], chunks: [] },
+        area_series: seriesWithoutFallback,
+      },
+      {
+        data: { href: "../pieces/cover1/data.zarr" },
         time: null,
         style: {
           kind: "categorical",
@@ -158,13 +174,25 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
       },
     ],
   };
-  context.mock.method(globalThis, "fetch", async () => Response.json(scene));
+  const fetched = context.mock.method(globalThis, "fetch", async () => Response.json(scene));
 
   const loaded = await loadScene("/scenes/example/scene.json");
 
-  assert.equal(loaded.version, "1.0");
-  assert.equal(loaded.area.geometry_href, "https://example.test/scenes/example/area.geojson");
-  assert.equal(loaded.data.href, "https://example.test/scenes/example/data.zarr");
+  assert.equal(
+    fetched.mock.calls[0].arguments[0],
+    "https://example.test/scenes/example/scene.v2.json",
+  );
+  assert.equal(loaded.version, "2.0");
+  assert.equal(loaded.area.geometry_href, "https://example.test/scenes/pieces/area1/area.geojson");
+  assert.equal(loaded.layers[0].data.href, "https://example.test/scenes/pieces/grid1/data.zarr");
+  assert.deepEqual(
+    loaded.layers[0].time?.chunks?.map((chunk) => chunk.href),
+    [
+      "https://example.test/scenes/pieces/chunk2014/data.zarr",
+      "https://example.test/scenes/pieces/chunk2015/data.zarr",
+    ],
+  );
+  assert.equal(loaded.layers[3].data.href, "https://example.test/scenes/pieces/cover1/data.zarr");
   assert.equal(loaded.layers[0].tiles?.url, "https://example.test/terrain/v1/{z}/{x}/{y}.webp");
   assert.equal(loaded.layers[1].tiles?.url, "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp");
   assert.deepEqual(loaded.layers[0].area_series, seriesWithFallback);
@@ -181,9 +209,9 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
   assert.ok(!("distribution" in loaded.layers[3]));
   assert.equal(loaded.credits.terms_passthrough, "Reuse is subject to each source licence.");
 
-  scene.version = "0.8";
+  scene.version = "1.0";
 
-  await assert.rejects(loadScene("/scenes/example/scene.json"), /format 0\.8/);
+  await assert.rejects(loadScene("/scenes/example/scene.json"), /format 1\.0/);
 });
 
 test("a failed geometry fetch warns once with the request details", async (context) => {
@@ -314,6 +342,31 @@ test("a failed covering zarr read warns once for the group", async (context) => 
   assert.equal(detail.phase, "zarr range");
   assert.equal(typeof detail.elapsedMs, "number");
   assert.match(detail.error, /connection reset/);
+});
+
+test("a failed zarr read names the piece it came from", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+
+  const store = mergingStore(
+    {
+      async get() {
+        return undefined;
+      },
+      async getRange() {
+        throw new Error("connection reset");
+      },
+    },
+    undefined,
+    "https://example.test/pieces/p1/data.zarr",
+  );
+  const asked = store.getRange!("/a", { offset: 0, length: 4 }).catch(() => "failed");
+  context.mock.timers.tick(1);
+  await asked;
+
+  const detail = (console.warn as unknown as WarnMock).mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.url, "https://example.test/pieces/p1/data.zarr/a");
 });
 
 test("a cancelled zarr metadata read stays quiet", async (context) => {

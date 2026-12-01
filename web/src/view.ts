@@ -9,7 +9,7 @@ import {
   storeSlice,
   type ChartSlice,
 } from "./charts/state";
-import { openStore, type Store } from "./data";
+import { createPieceOpener, openStore, type OpenPiece } from "./data";
 import {
   DROPPED_NOTE,
   displayUnitsFrom,
@@ -209,18 +209,21 @@ export function mountScene(
   const chartsSessionOnly = resolved.sessionOnly;
 
   try {
-    const dataStore = openStore(scene.data.href);
-    dataStore.catch((error) => addNote(`Cannot open the data: ${error.message}`));
+    const openPiece = createPieceOpener((href) => {
+      const opening = openStore(href);
+      opening.catch((error) => addNote(`Cannot open the data: ${error.message}`));
+      return opening;
+    });
 
     const shift = worldShift(scene.area.bbox);
     addOutline(map, scene, shift, addNote, () => isMounted, display.outline);
     addSlotAnchors(map);
     mounted.push(
-      ...mountLayerViews(map, scene.layers, dataStore, shift, addNote, display, changeDisplay),
+      ...mountLayerViews(map, scene.layers, openPiece, shift, addNote, display, changeDisplay),
     );
     views.push(...mounted.map(({ view }) => view));
 
-    blend = mountBlend(map, mounted, dataStore, shift, addNote);
+    blend = mountBlend(map, mounted, openPiece, shift, addNote);
 
     const drawLayers = mounted.map(({ layer }) => layer);
     const store = createSceneStore(drawLayers, display, resolved.slice, scene.layers);
@@ -494,7 +497,7 @@ function addSlotAnchors(map: MapLibreMap) {
 function mountLayerViews(
   map: MapLibreMap,
   layers: LayerDoc[],
-  store: Promise<Store>,
+  openPiece: OpenPiece,
   shift: number,
   addNote: AddNote,
   display: SceneDisplay,
@@ -527,7 +530,7 @@ function mountLayerViews(
     try {
       const view = kind!.create({
         map,
-        store,
+        openPiece,
         layer,
         shift,
         slots: SLOTS,
@@ -556,7 +559,7 @@ function mountLayerViews(
 function mountBlend(
   map: MapLibreMap,
   mounted: MountedLayer[],
-  store: Promise<Store>,
+  openPiece: OpenPiece,
   shift: number,
   addNote: AddNote,
 ) {
@@ -581,7 +584,7 @@ function mountBlend(
   try {
     return createBlendView([rain, temperature], {
       map,
-      store,
+      openPiece,
       shift,
       slots: SLOTS,
       report,

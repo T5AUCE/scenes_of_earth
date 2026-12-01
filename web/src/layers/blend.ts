@@ -24,7 +24,7 @@ import type { LayerContext, LayerDoc, LayerView, TimeDoc } from "../types";
 import { displayStops } from "../units";
 import { BLEND, type Draw, differingPeriodNote, missingStepNote } from "./allocate";
 import { ImageCrossfade } from "./crossfade";
-import { fieldReader } from "./field";
+import { fieldReader } from "./field-reader";
 
 const BLEND_OPACITY = 0.8;
 const SMOOTH_NOTE = "for display; values are per cell";
@@ -36,7 +36,7 @@ const BLEND_COLORS = lut2d(RAIN_TEMPERATURE_GRID);
 /** What the blend needs from the scene beyond its two layers. */
 export interface BlendContext extends Pick<
   LayerContext,
-  "map" | "store" | "shift" | "slots" | "report"
+  "map" | "openPiece" | "shift" | "slots" | "report"
 > {
   /** The custom range set in a layer's menu, or null while its fitted range applies. */
   rangeOf(layerId: string): [number, number] | null;
@@ -104,7 +104,7 @@ class Blend implements BlendView {
   constructor([rain, temperature]: readonly [LayerDoc, LayerDoc], context: BlendContext) {
     this.context = context;
 
-    const { map, store, shift, slots } = context;
+    const { map, openPiece, shift, slots } = context;
     this.fade = new ImageCrossfade(BLEND_OPACITY, {
       setImage: (slot, image) => setImage(map, this.fadeIds[slot], image),
       setOpacities: (opacities) => setPairOpacities(map, this.fadeIds, opacities),
@@ -125,7 +125,7 @@ class Blend implements BlendView {
         time: layer.time,
         fitted: layer.style.stops,
         table: layer === finer ? table : crossSampleTable(table, finer.grid, layer.grid),
-        reader: fieldReader(layer, store),
+        reader: fieldReader(layer, openPiece),
       };
     };
     this.halves = [halfOf(rain), halfOf(temperature)];

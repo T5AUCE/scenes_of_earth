@@ -1,7 +1,7 @@
 import * as zarr from "zarrita";
 
 import { mergingStore } from "./merging-store";
-import type { ArrayDoc, LayerDoc } from "./types";
+import type { ArrayDoc, ChunkDoc, LayerDoc } from "./types";
 
 /** An opened bundle store, as returned by openStore. */
 export type Store = Awaited<ReturnType<typeof openStore>>;
@@ -20,14 +20,65 @@ const DECODE_CHECK_CELLS = 4096;
 // An opened array keeps the shard indexes it has read, so it is opened once per path.
 const openedArrays = new WeakMap<object, Map<string, Promise<OpenedArray>>>();
 
-/** Opens a bundle's Zarr v3 store; suffix ranges read a shard index without a HEAD first. */
+/** Opens the store of one piece by its href, once per scene. */
+export type OpenPiece = (href: string) => Promise<Store>;
+
+/** One piece's reads of a span of steps, with the first step's index inside that piece. */
+export interface ChunkSpan {
+  href: string;
+  index: number;
+  count: number;
+}
+
+/** Opens a piece's Zarr v3 store; suffix ranges read a shard index without a HEAD first. */
 export function openStore(href: string) {
-  return bundleStore(new zarr.FetchStore(href, { useSuffixRequest: true }));
+  return bundleStore(new zarr.FetchStore(href, { useSuffixRequest: true }), href);
 }
 
 /** Wraps a fetching store so chunk reads of the same tick share requests. */
-export function bundleStore(fetching: zarr.AsyncReadable) {
-  return zarr.withMaybeConsolidatedMetadata(mergingStore(fetching), { format: "v3" });
+export function bundleStore(fetching: zarr.AsyncReadable, baseUrl = "") {
+  return zarr.withMaybeConsolidatedMetadata(mergingStore(fetching, undefined, baseUrl), {
+    format: "v3",
+  });
+}
+
+/** Opens each piece's store the first time its href is asked for and shares it afterwards. */
+export function createPieceOpener(open: (href: string) => Promise<Store> = openStore): OpenPiece {
+  const opened = new Map<string, Promise<Store>>();
+
+  return (href) => {
+    if (!opened.has(href)) {
+      const opening = open(href);
+      // A failed open is dropped so the next read retries it.
+      opening.catch(() => opened.delete(href));
+      opened.set(href, opening);
+    }
+
+    return opened.get(href)!;
+  };
+}
+
+/**
+ * Splits `count` steps from `first` at the edges of the series' chunks. Each span names the chunk
+ * that holds its steps and where the first of them sits in that chunk's own time axis.
+ */
+export function chunkSpans(chunks: readonly ChunkDoc[], first: number, count: number): ChunkSpan[] {
+  const spans: ChunkSpan[] = [];
+  const end = first + count;
+  let step = first;
+
+  while (step < end) {
+    const chunk = chunks.find(
+      (candidate) => step >= candidate.first && step < candidate.first + candidate.count,
+    );
+    if (!chunk) throw new Error(`Step ${step} lies in no chunk of the series`);
+
+    const taken = Math.min(end, chunk.first + chunk.count) - step;
+    spans.push({ href: chunk.href, index: chunk.offset + step - chunk.first, count: taken });
+    step += taken;
+  }
+
+  return spans;
 }
 
 /** Reads a selection of one array from the bundle's Zarr store. */
