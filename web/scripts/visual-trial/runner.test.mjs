@@ -2089,6 +2089,7 @@ function writeExistingScene(directory, scene) {
   fs.writeFileSync(
     path.join(sceneDir, "scene.json"),
     JSON.stringify({
+      version: "2.0",
       id: scene.id,
       area: { boundary: { id: scene.area, name: scene.area } },
       layers: scene.layers.map((id) => ({ id })),

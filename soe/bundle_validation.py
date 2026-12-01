@@ -1,4 +1,4 @@
-"""Validate scene.json's layer contract and attribution requirements."""
+"""Validate the scene manifest's layer contract and attribution requirements."""
 
 import itertools
 import math
@@ -13,6 +13,9 @@ from .sources import SOURCE_ROLE, STOP_COUNT
 JsonObject = dict[str, Any]  # a decoded JSON object, such as scene.json or one of its blocks
 
 MANIFEST_VERSION = "2.0"  # the manifest of a scene made of pieces
+
+PIECE_KINDS = ("area", "static", "series-grid", "chunk")
+LAYER_PIECE_KINDS = ("static", "series-grid")  # pieces whose arrays come from credited sources
 
 MIN_STOPS = 2
 STYLE_KINDS = ("field", "categorical", "terrain")
@@ -42,8 +45,8 @@ OVERTURE_CC_LICENCE = "CC BY 4.0"
 FRACTION_TOLERANCE = 1e-12  # summation order may nudge an exact share slightly above one
 
 
-def validate(doc: JsonObject, expected_version: str = "1.0") -> list[str]:
-    """Return a list of problems (empty when the bundle is fine)."""
+def validate(doc: JsonObject) -> list[str]:
+    """Return the problems of a scene manifest (empty when it is fine)."""
     if not isinstance(doc, dict):
         return ["scene must be an object"]
 
@@ -53,8 +56,8 @@ def validate(doc: JsonObject, expected_version: str = "1.0") -> list[str]:
         return missing
 
     problems = []
-    if doc["version"] != expected_version:
-        problems.append(f"version must be {expected_version}")
+    if doc["version"] != MANIFEST_VERSION:
+        problems.append(f"version must be {MANIFEST_VERSION}")
 
     layers = doc.get("layers")
     if not isinstance(layers, list):
@@ -69,8 +72,45 @@ def validate(doc: JsonObject, expected_version: str = "1.0") -> list[str]:
     problems += _attribution_problems(doc)
     for layer in layers:
         problems += _layer_problems(layer)
-        if expected_version == MANIFEST_VERSION:
-            problems += _piece_data_problems(layer)
+        problems += _piece_data_problems(layer)
+
+    return problems
+
+
+def validate_piece(document: JsonObject) -> list[str]:
+    """Return the problems of a piece's piece.json, where a layer piece must credit its sources."""
+    if not isinstance(document, dict):
+        return ["piece must be an object"]
+
+    problems = []
+    if document.get("kind") not in PIECE_KINDS:
+        problems.append("piece kind must be one of " + ", ".join(PIECE_KINDS))
+
+    if not isinstance(document.get("id"), str) or not document["id"]:
+        problems.append("piece id must be a non-empty string")
+
+    if document.get("kind") in LAYER_PIECE_KINDS:
+        problems += _piece_source_problems(document.get("sources"))
+
+    return problems
+
+
+def _piece_source_problems(sources: object) -> list[str]:
+    if not isinstance(sources, list) or not sources:
+        return ["a layer piece must list its sources"]
+
+    problems = []
+    for source in sources:
+        if not isinstance(source, dict):
+            problems.append("a piece source must be an object")
+            continue
+
+        name = source.get("name", "?")
+        problems += [
+            f"{name}: missing {key}" for key in ("licence", "attribution") if not source.get(key)
+        ]
+        if source.get("disclaimer_required") and not source.get("disclaimer"):
+            problems.append(f"{name}: missing disclaimer")
 
     return problems
 

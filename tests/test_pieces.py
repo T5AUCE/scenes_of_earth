@@ -5,20 +5,18 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import numpy as np
 import pytest
 import zarr
 from shapely.geometry import Polygon, box
 
 from soe import scene_pieces
 from soe.areas import Area
-from soe.build import SourceChanged, build_scene
 from soe.bundle import MANIFEST_VERSION, validate
 from soe.manifest import make_manifest
 from soe.piece_store import DOCUMENT_NAME, STORE_NAME, PieceStore
-from soe.scene_pieces import build_pieces
+from soe.scene_pieces import SourceChanged, build_pieces
 from soe.sources import SOURCES
-from tests.helpers import BOUNDARY, HASH_A, LAND_COVER, NAIROBI, RAIN, TERRAIN, recipe_of
+from tests.helpers import BOUNDARY, LAND_COVER, NAIROBI, RAIN, TERRAIN, recipe_of
 from tests.test_build import EmptyFallbackSource, rain_with_gaps
 
 AREA = Area(NAIROBI, BOUNDARY)
@@ -153,21 +151,6 @@ def test_store_keeps_no_lock_once_a_piece_is_published(store):
     assert store._locks == {}
 
 
-def test_chunk_of_a_series_holds_the_values_a_scene_build_writes(store, tmp_path):
-    recipe = recipe_of(AREA, [RAIN], "2015-01", "2015-12")
-    build(store, recipe)
-    build_scene(HASH_A, AREA, "2015-01", "2015-12", [RAIN], "Test", tmp_path / "v1")
-
-    chunk = recipe.layers[0].chunks[0]
-    piece = zarr.open_group(store.path(chunk.piece_id) / STORE_NAME, mode="r")
-    scene = zarr.open_group(tmp_path / "v1" / HASH_A / "data.zarr", mode="r")
-
-    assert np.array_equal(piece["chirps_monthly/precip"][...], scene["chirps_monthly/precip"][...])
-    assert np.array_equal(piece["chirps_monthly/time"][...], scene["chirps_monthly/time"][...])
-    grid = zarr.open_group(store.path(recipe.layers[0].piece_id) / STORE_NAME, mode="r")
-    assert np.array_equal(grid["chirps_monthly/mask"][...], scene["chirps_monthly/mask"][...])
-
-
 def test_chunk_whose_local_data_changed_is_not_published(store, monkeypatch):
     recipe = recipe_of(AREA, [RAIN])
     monkeypatch.setattr(type(RAIN), "local_revision", lambda self, steps: "replaced", raising=False)
@@ -188,30 +171,28 @@ def test_each_piece_credits_its_own_sources(store):
         assert root.attrs["credits"]["lines"] == [sources[0]["attribution"]]
 
 
-def test_manifest_of_a_year_matches_the_statistics_of_a_scene_build(store, tmp_path):
+def test_manifest_statistics_match_the_values_the_chunks_hold(store):
     recipe = recipe_of(AREA, [TERRAIN, RAIN], "2015-01", "2015-12")
     build(store, recipe)
-    build_scene(HASH_A, AREA, "2015-01", "2015-12", [TERRAIN, RAIN], "Test", tmp_path / "v1")
-    scene = json.loads((tmp_path / "v1" / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    layer = recipe.layers[1]
 
     manifest = make_manifest(recipe, "Test", AREA, store)
     rain = {layer["id"]: layer for layer in manifest["layers"]}["chirps_monthly"]
-    expected = {layer["id"]: layer for layer in scene["layers"]}["chirps_monthly"]
+    grid = zarr.open_group(store.path(layer.piece_id) / STORE_NAME, mode="r")["chirps_monthly"]
+    chunk = zarr.open_group(store.path(layer.chunks[0].piece_id) / STORE_NAME, mode="r")
+    raw = chunk["chirps_monthly/precip"][...][:, grid["mask"][...] == 1]
+    values = raw * chunk["chirps_monthly/precip"].attrs["scale_factor"]
 
     assert manifest["version"] == MANIFEST_VERSION
-    assert rain["stats"]["min"] == expected["stats"]["min"]
-    assert rain["stats"]["max"] == expected["stats"]["max"]
-    assert rain["stats"]["mean"] == pytest.approx(expected["stats"]["mean"])
-    assert rain["stats"]["p98"] == pytest.approx(expected["stats"]["p98"], rel=0.01)
-    assert rain["style"]["stops"] == pytest.approx(expected["style"]["stops"], rel=0.01)
-    assert rain["area_series"] == expected["area_series"]
-    assert rain["time"]["values"] == expected["time"]["values"]
-    assert rain["grid"] == expected["grid"]
-    assert manifest["credits"] == scene["credits"]
-    [v1_notice] = scene["notices"]["limits"]
-    [notice] = manifest["notices"]["limits"]
-    assert notice.startswith(v1_notice)
-    assert validate(manifest, MANIFEST_VERSION) == []
+    assert rain["stats"]["min"] == pytest.approx(values.min(), abs=0.1)
+    assert rain["stats"]["max"] == pytest.approx(values.max(), abs=0.1)
+    assert rain["stats"]["mean"] == pytest.approx(values.mean(), rel=0.01)
+    assert rain["time"]["count"] == len(rain["area_series"]["values"]) == 12
+    assert (
+        manifest["credits"]["lines"][0]
+        == store.document(recipe.layers[0].piece_id)["sources"][0]["attribution"]
+    )
+    assert validate(manifest) == []
 
 
 def test_manifest_statistics_follow_the_requested_months_over_the_same_pieces(store):
@@ -336,9 +317,7 @@ def test_manifest_with_a_gap_between_its_chunks_is_invalid(store):
 
     manifest["layers"][0]["time"]["chunks"][1]["first"] = 3
 
-    assert "chirps_monthly: time.chunks must follow each other without gaps" in validate(
-        manifest, MANIFEST_VERSION
-    )
+    assert "chirps_monthly: time.chunks must follow each other without gaps" in validate(manifest)
 
 
 def test_manifest_layer_without_a_piece_href_is_invalid(store):
@@ -348,4 +327,4 @@ def test_manifest_layer_without_a_piece_href_is_invalid(store):
 
     del manifest["layers"][0]["data"]
 
-    assert "terrain: data.href must name the layer's piece" in validate(manifest, MANIFEST_VERSION)
+    assert "terrain: data.href must name the layer's piece" in validate(manifest)

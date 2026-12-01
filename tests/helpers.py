@@ -13,13 +13,16 @@ from shapely.geometry import MultiPolygon, Polygon, box
 
 from soe import db
 from soe.areas import Area
-from soe.build import build_scene
-from soe.bundle import JsonObject
+from soe.bundle import MANIFEST_FILE, JsonObject
 from soe.ingest.cubes import write_months
 from soe.ingest.era5 import INGEST_SPECS
+from soe.layer_writer import ProgressCallback
+from soe.manifest import make_manifest, write_manifest
 from soe.piece_ids import Revision
-from soe.plan import Plan, plan
+from soe.piece_store import PieceStore
+from soe.plan import LayerPlan, plan_area, plan_layer, scene_datasets
 from soe.recipe import SceneRecipe, make_recipe
+from soe.scene_pieces import build_pieces
 from soe.scene_request import chunk_revisions, id_bbox
 from soe.sources import (
     CHIRPS_CUBE,
@@ -58,7 +61,6 @@ HASH_A, HASH_B, HASH_C = "a" * 20, "b" * 20, "c" * 20
 
 WORLD_BBOX = (-180.0, -90.0, 180.0, 90.0)
 
-CONTRACT_VERSION = "1.0"  # scene.json format that the validator accepts
 GENERATOR_VERSION = "0.9.1"  # soe release that writes the current bundles
 
 
@@ -124,23 +126,132 @@ def recipe_of(
     return make_recipe(geometry_id, id_bbox(area), datasets, period, revisions)
 
 
-def plan_months(area: Area, datasets: list[Dataset], months: int = 12) -> Plan:
-    """Plan `months` months starting in 1990-01."""
-    end = f"{1990 + (months - 1) // 12}-{(months - 1) % 12 + 1:02d}"
-    return plan(area, datasets, "1990-01", end)
+def layer_plan_of(area: Area, dataset: Dataset) -> LayerPlan:
+    """The plan of one layer of the area, which never depends on other layers or the period."""
+    return plan_layer(plan_area(area), dataset)
+
+
+def build_scene(
+    scene_id: str,
+    area: Area,
+    start: str | None,
+    end: str | None,
+    datasets: list[Dataset],
+    title: str,
+    scenes_dir: Path | str,
+    progress: ProgressCallback = lambda fraction, stage: None,
+) -> int:
+    """Build the pieces and the manifest of a scene and return the manifest's size in bytes.
+
+    The manifest is published under `scene_id`, so tests need not know the id that the pieces
+    give the scene.
+    """
+    datasets = scene_datasets(area, datasets)
+    recipe = recipe_of(area, datasets, start or "2015-01", end or "2015-06")
+    store = PieceStore(scenes_dir)
+    build_pieces(recipe, area, store, progress)
+
+    manifest = {**make_manifest(recipe, title, area, store), "id": scene_id}
+    size = write_manifest(scenes_dir, manifest)
+    progress(1.0, None)
+
+    return size
+
+
+def read_manifest(scene_dir: Path) -> JsonObject:
+    return json.loads((scene_dir / MANIFEST_FILE).read_text(encoding="utf-8"))
+
+
+def scene_area_path(scene_dir: Path) -> Path:
+    """The area.geojson that the scene's manifest names, which lies in the area piece."""
+    manifest = read_manifest(scene_dir)
+    return (scene_dir / manifest["area"]["geometry_href"]).resolve()
 
 
 def build_nairobi(
     tmp_path: Path, months: tuple[str, str] = ("2015-01", "2016-02")
-) -> tuple[JsonObject, zarr.Group]:
-    """Build a Nairobi terrain and rain scene; return its scene.json and opened Zarr store."""
+) -> tuple[JsonObject, "SceneArrays"]:
+    """Build a Nairobi terrain and rain scene; return its manifest and its joined arrays."""
     build_scene(
         HASH_A, Area(NAIROBI, BOUNDARY), months[0], months[1], [TERRAIN, RAIN], "Test", tmp_path
     )
     scene_dir = tmp_path / HASH_A
-    document = json.loads((scene_dir / "scene.json").read_text(encoding="utf-8"))
 
-    return document, zarr.open_group(scene_dir / "data.zarr", mode="r")
+    return read_manifest(scene_dir), SceneArrays(scene_dir)
+
+
+class JoinedArray:
+    """Values joined from several pieces, with the attributes of the first piece's array."""
+
+    def __init__(self, first: zarr.Array, values: np.ndarray) -> None:
+        self._first = first
+        self._values = values
+        self.shape = values.shape
+        self.dtype = values.dtype
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._first, name)
+
+    def __getitem__(self, key: object) -> np.ndarray:
+        return self._values[key]
+
+
+class LayerArrays:
+    """The arrays of one layer of a built scene, joined across the chunks of a series."""
+
+    def __init__(self, scene_dir: Path, layer: JsonObject) -> None:
+        self._layer = layer
+        self._group = _open_layer(scene_dir, layer["data"]["href"], layer["id"])
+        self.attrs = self._group.attrs
+
+        time = layer["time"]
+        chunks = time["chunks"] if time else []
+        self._chunks = [_open_layer(scene_dir, chunk["href"], layer["id"]) for chunk in chunks]
+        self._spans = [(chunk["offset"], chunk["offset"] + chunk["count"]) for chunk in chunks]
+
+    def __contains__(self, name: str) -> bool:
+        return name in dict(self.members())
+
+    def members(self) -> list[tuple[str, "zarr.Array | JoinedArray"]]:
+        names = {name for name, _ in self._group.members()}
+        if self._chunks:
+            names |= {name for name, _ in self._chunks[0].members()}
+
+        return [(name, self[name]) for name in sorted(names)]
+
+    def __getitem__(self, name: str) -> "zarr.Array | JoinedArray":
+        if name in dict(self._group.members()):
+            return self._group[name]
+
+        parts = [chunk[name] for chunk in self._chunks]
+        if name in ("time", self._layer["arrays"]["value"]["path"].split("/")[-1]):
+            steps = [
+                part[start:stop] for part, (start, stop) in zip(parts, self._spans, strict=True)
+            ]
+            return JoinedArray(parts[0], np.concatenate(steps))
+
+        return JoinedArray(parts[0], np.bitwise_or.reduce([part[...] for part in parts]))
+
+
+class SceneArrays:
+    """The arrays of a built scene by 'layer/array', as one store over its pieces.
+
+    A series array joins the requested steps of its chunks, and the source codes and gaps of the
+    chunks are merged. Every other array is read from the layer's piece.
+    """
+
+    def __init__(self, scene_dir: Path) -> None:
+        self._scene_dir = scene_dir
+        self._layers = {layer["id"]: layer for layer in read_manifest(scene_dir)["layers"]}
+
+    def __getitem__(self, path: str) -> "zarr.Array | JoinedArray | LayerArrays":
+        layer_id, _, name = path.partition("/")
+        layer = LayerArrays(self._scene_dir, self._layers[layer_id])
+        return layer[name] if name else layer
+
+
+def _open_layer(scene_dir: Path, href: str, layer_id: str) -> zarr.Group:
+    return zarr.open_group((scene_dir / href).resolve(), mode="r")[layer_id]
 
 
 def boundary_row(

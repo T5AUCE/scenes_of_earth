@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import posixpath
 import threading
 import time
 from dataclasses import replace
@@ -32,6 +33,7 @@ from soe.sources import (
 from tests.helpers import (
     FIJI,
     ReingestedSource,
+    SceneArrays,
     boundary_row,
     harmonic_island,
     write_cube,
@@ -41,6 +43,11 @@ from tests.helpers import (
 POLL_ATTEMPTS = 100
 POLL_INTERVAL_SECS = 0.1
 SQUARE = mapping(box(36.5, -1.5, 37.5, -0.5))
+
+
+def served_url(bundle_url: str, href: str) -> str:
+    """The URL of a file that the manifest at `bundle_url` names by its relative `href`."""
+    return posixpath.normpath(posixpath.join(posixpath.dirname(bundle_url), href))
 
 
 @pytest.fixture
@@ -276,7 +283,7 @@ def test_post_poll_and_serve(env):
     assert [layer["id"] for layer in scene["layers"]] == ["terrain", "chirps_monthly"]
 
     terrain = scene["layers"][0]
-    assert scene["version"] == "1.0" and terrain["arrays"] == {} and terrain["stats"]["p98"] > 0
+    assert scene["version"] == "2.0" and terrain["arrays"] == {} and terrain["stats"]["p98"] > 0
     assert terrain["tiles"]["source"]["attribution"] in scene["credits"]["lines"]
     assert scene["credits"]["terms_passthrough"]
     assert scene["generator"]["version"] == "0.9.1"
@@ -290,7 +297,8 @@ def test_post_poll_and_serve(env):
     assert validate(scene) == []
     assert client.get(f"/scenes/{scene_id}/scene.json").json()["id"] == scene_id
 
-    assert client.get(f"/scenes/{scene_id}/data.zarr/zarr.json").status_code == 200
+    store_url = served_url(done["bundle_url"], terrain["data"]["href"])
+    assert client.get(f"{store_url}/zarr.json").status_code == 200
     assert client.get(f"/scenes/.tmp/{scene_id}/scene.json").status_code == 404
 
     # Immutable bundles must be reusable without new reads.
@@ -385,7 +393,7 @@ def test_rain_above_the_cube_maximum_is_filled_from_era5_with_provenance_and_not
         assert done["status"] == "done"
         scene = client.get(done["bundle_url"]).json()
 
-    group = zarr.open_group(tmp_path / "scenes" / scene_id / "data.zarr", mode="r")
+    group = SceneArrays(tmp_path / "scenes" / scene_id)
     codes = group["chirps_monthly/source"][:]
     inside = group["chirps_monthly/mask"][:] == 1
     layer = scene["layers"][0]
@@ -485,7 +493,7 @@ def test_coverage_without_room_for_whole_aggregation_blocks_is_refused_before_re
     registry["era5land_temperature"] = replace(
         registry["era5land_temperature"], coverage=(-180, -1, 180, 1)
     )
-    monkeypatch.setattr("soe.plan.MAX_OUTPUT_BYTES", 1200)
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", 6000)
     app = create_app(tmp_path / "soe.db", tmp_path / "scenes", registry)
     request = body(
         layers=["era5land_temperature"],
@@ -555,11 +563,11 @@ def test_overture_boundary_scene_carries_local_names_and_border_zoom(
         scene_id = client.post("/api/scenes", json=request).json()["id"]
         done = wait_for(client, scene_id)
         scene = client.get(done["bundle_url"]).json()
-        outline = client.get(f"/scenes/{scene_id}/area.geojson").json()
+        outline = client.get(served_url(done["bundle_url"], scene["area"]["geometry_href"])).json()
 
     assert done["status"] == "done"
     assert validate(scene) == []
-    assert scene["version"] == "1.0"
+    assert scene["version"] == "2.0"
     assert scene["area"]["border_level"] == 4
     assert scene["area"]["border_min_zoom"] == 5
     assert scene["area"]["boundary"]["name_local"] == "Test Local"
@@ -591,18 +599,6 @@ def test_rejections_happen_before_any_read(env):
         response = client.post("/api/scenes", json={**body(), **extra})
         assert response.status_code == 422, (extra, response.text)
 
-    assert source.reads == 0
-
-
-def test_period_too_long_for_the_v1_bundle_fails_the_build_before_any_read(env):
-    client, source, _ = env
-    area = {"type": "polygon", "geometry": mapping(box(-60, -20, 40, 10))}
-
-    response = client.post("/api/scenes", json=body(area=area, start="1981-01", end="2026-08"))
-    failed = wait_for(client, response.json()["id"])
-
-    assert response.status_code == 202
-    assert "too large to read" in failed["error"]
     assert source.reads == 0
 
 
@@ -713,7 +709,7 @@ def test_scene_cut_to_land_is_built_with_its_outline_and_credit(
         scene_id = client.post("/api/scenes", json=body()).json()["id"]
         done = wait_for(client, scene_id)
         scene = client.get(done["bundle_url"]).json()
-        outline = client.get(f"/scenes/{scene_id}/area.geojson").json()
+        outline = client.get(served_url(done["bundle_url"], scene["area"]["geometry_href"])).json()
         borders_response = client.get(f"/scenes/{scene_id}/borders.geojson")
 
     assert done["status"] == "done"
@@ -1501,7 +1497,7 @@ def test_status_has_a_stage_while_building_and_null_when_done(tmp_path):
         release.set()
         done = wait_for(client, scene_id)
 
-    assert running["status"] == "running" and running["stage"].startswith("Terrain")
+    assert running["status"] == "running" and running["stage"].startswith("Rainfall")
     assert done["status"] == "done" and done["stage"] is None and done["progress"] == 1.0
 
 

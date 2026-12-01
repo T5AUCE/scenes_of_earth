@@ -9,12 +9,10 @@ from shapely.geometry import box
 
 from soe import db
 from soe.areas import Area
-from soe.build import build_scene
-from soe.bundle import SYNTHETIC_DATA_CREDIT, credits, validate
+from soe.bundle import MANIFEST_VERSION, SYNTHETIC_DATA_CREDIT, credits, validate, validate_piece
 from soe.land import clip_area_to_land, write_land_store
 from soe.sources import SOURCES
 from tests.helpers import (
-    CONTRACT_VERSION,
     GENERATOR_VERSION,
     HASH_A,
     HASH_B,
@@ -23,13 +21,16 @@ from tests.helpers import (
     RAIN,
     TERRAIN,
     build_nairobi,
+    build_scene,
+    read_manifest,
+    scene_area_path,
 )
 
 
 def test_validate_catches_missing_attribution(tmp_path):
     build_scene(HASH_B, Area(NAIROBI), "2015-01", "2015-03", [TERRAIN, RAIN], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_B / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_B)
     doc["layers"][0]["source"]["disclaimer"] = "not in credits.disclaimers"
 
     assert any("disclaimer" in problem for problem in validate(doc))
@@ -41,7 +42,7 @@ def test_validate_catches_missing_attribution(tmp_path):
 def test_validate_requires_the_disclaimer_a_source_marks_required(tmp_path):
     build_scene(HASH_B, Area(NAIROBI), "2015-01", "2015-03", [TERRAIN, RAIN], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_B / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_B)
     del doc["layers"][0]["source"]["disclaimer"]
 
     assert any("missing disclaimer" in problem for problem in validate(doc))
@@ -114,7 +115,7 @@ def test_scene_json_states_the_requested_period(tmp_path):
     doc, store = build_nairobi(tmp_path, ("2015-01", "2016-02"))
     rain = doc["layers"][1]
 
-    assert doc["version"] == "1.0"
+    assert doc["version"] == MANIFEST_VERSION
     assert doc["period"] == {"start": "2015-01-01", "end": "2016-03-01", "step": "P1M"}
     assert rain["time"]["method"] == "sum"
     assert store["chirps_monthly/precip"].attrs["cell_methods"] == "time: sum"
@@ -122,9 +123,9 @@ def test_scene_json_states_the_requested_period(tmp_path):
 
 def test_validate_rejects_a_previous_bundle_format(tmp_path):
     doc, _ = build_nairobi(tmp_path, ("2015-01", "2015-01"))
-    doc["version"] = "0.6"
+    doc["version"] = "1.0"
 
-    assert validate(doc, "0.8") == ["version must be 0.8"]
+    assert validate(doc) == ["version must be 2.0"]
 
 
 @pytest.mark.parametrize(
@@ -158,7 +159,7 @@ def test_validate_reports_a_missing_mask_field_without_raising(tmp_path, key):
 def test_static_only_scene_has_no_period(tmp_path):
     build_scene(HASH_B, Area(NAIROBI), None, None, [TERRAIN], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_B / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_B)
 
     assert doc["period"] is None and validate(doc) == []
 
@@ -372,7 +373,7 @@ def test_tiles_need_positive_size_and_nonnegative_zoom(tmp_path):
 
 def test_land_cover_layer_is_valid_and_credits_worldcover(tmp_path):
     build_scene(HASH_A, Area(NAIROBI), None, None, [LAND_COVER], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     layer = doc["layers"][0]
 
     assert validate(doc) == []
@@ -384,7 +385,7 @@ def test_land_cover_layer_is_valid_and_credits_worldcover(tmp_path):
 @pytest.mark.parametrize("style_palette", [{}, {"palette": "painted"}])
 def test_categorical_palette_may_be_missing_or_known(tmp_path, style_palette):
     build_scene(HASH_A, Area(NAIROBI), None, None, [LAND_COVER], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     style = doc["layers"][0]["style"]
     del style["palette"]
     style.update(style_palette)
@@ -395,7 +396,7 @@ def test_categorical_palette_may_be_missing_or_known(tmp_path, style_palette):
 @pytest.mark.parametrize("palette", ["unknown", "ink-blue", "", None, 1, True, [], {}])
 def test_categorical_palette_rejects_unknown_names_and_non_text_values(tmp_path, palette):
     build_scene(HASH_A, Area(NAIROBI), None, None, [LAND_COVER], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     layer = doc["layers"][0]
     layer["style"]["palette"] = palette
 
@@ -409,7 +410,7 @@ def test_bundle_carries_the_current_contract_and_generator(tmp_path):
     series = rain["area_series"]
     distribution = terrain["distribution"]
 
-    assert doc["version"] == CONTRACT_VERSION
+    assert doc["version"] == MANIFEST_VERSION
     assert doc["generator"]["version"] == GENERATOR_VERSION
     assert doc["generator"]["name"] == "soe"
     assert series["statistic"] == "mean"
@@ -463,7 +464,7 @@ def test_distribution_applicability_follows_kind_not_dataset_id(tmp_path):
     assert any("must not have distribution" in problem for problem in validate(extra))
 
     build_scene(HASH_B, Area(NAIROBI), None, None, [LAND_COVER], "T", tmp_path)
-    cover_doc = json.loads((tmp_path / HASH_B / "scene.json").read_text(encoding="utf-8"))
+    cover_doc = read_manifest(tmp_path / HASH_B)
     cover_extra = copy.deepcopy(cover_doc)
     cover_extra["layers"][0]["distribution"] = copy.deepcopy(doc["layers"][0]["distribution"])
 
@@ -714,7 +715,7 @@ def test_contract_rejects_wrong_versions_and_missing_terms(tmp_path):
     old_contract = copy.deepcopy(doc)
     old_contract["version"] = "0.6"
 
-    assert validate(old_contract) == ["version must be 1.0"]
+    assert validate(old_contract) == ["version must be 2.0"]
 
     old_generator = copy.deepcopy(doc)
     old_generator["generator"]["version"] = "0.8.1"
@@ -964,10 +965,10 @@ def test_bundle_outline_is_a_named_display_feature(tmp_path):
     from shapely.geometry import shape
 
     build_nairobi(tmp_path, ("2015-01", "2015-03"))
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    feature = json.loads((tmp_path / HASH_A / "area.geojson").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
+    feature = json.loads(scene_area_path(tmp_path / HASH_A).read_text(encoding="utf-8"))
 
-    assert doc["area"]["geometry_href"] == "area.geojson"
+    assert doc["area"]["geometry_href"].endswith("/area.geojson")
     assert feature["type"] == "Feature" and feature["properties"]["name"] == "Testland"
     assert shape(feature["geometry"]).is_valid
     assert validate(doc) == []
@@ -1119,7 +1120,7 @@ def test_bundle_rejects_version_0_8(tmp_path):
     doc, _ = build_nairobi(tmp_path, ("2015-01", "2015-01"))
     doc["version"] = "0.8"
 
-    assert validate(doc) == ["version must be 1.0"]
+    assert validate(doc) == ["version must be 2.0"]
 
 
 def test_drawn_shape_cut_to_land_has_no_border_runs_and_no_borders_file(tmp_path):
@@ -1131,7 +1132,7 @@ def test_drawn_shape_cut_to_land_has_no_border_runs_and_no_borders_file(tmp_path
     build_scene("a" * 20, area, "2015-01", "2015-02", [TERRAIN], "Test", tmp_path / "scenes")
 
     scene_dir = tmp_path / "scenes" / ("a" * 20)
-    feature = json.loads((scene_dir / "area.geojson").read_text())
+    feature = json.loads(scene_area_path(scene_dir).read_text())
 
     assert "border_runs" not in feature["properties"]
     assert not (scene_dir / "borders.geojson").exists()
@@ -1148,10 +1149,37 @@ def test_overture_boundary_licence_lists_cc_by_when_sourced(tmp_path):
     area = Area(NAIROBI, boundary)
 
     build_scene("b" * 20, area, "2015-01", "2015-02", [TERRAIN], "Test", tmp_path)
-    doc = json.loads((tmp_path / ("b" * 20) / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / ("b" * 20))
 
     assert "CC BY 4.0" in doc["area"]["boundary"]["licence"]
     assert "ODbL" in doc["area"]["boundary"]["licence"]
     assert doc["area"]["boundary"]["name_local"] == "Testville"
     assert doc["area"]["boundary"]["version"] == SOURCES["Overture Maps divisions"]["version"]
     assert validate(doc) == []
+
+
+def test_a_layer_piece_must_credit_each_of_its_sources():
+    piece = {"kind": "static", "id": "a" * 20, "sources": [dict(SOURCES["glo90"])]}
+
+    assert validate_piece(piece) == []
+
+    piece["sources"][0]["attribution"] = ""
+    problems = validate_piece(piece)
+
+    assert any("missing attribution" in problem for problem in problems)
+    assert validate_piece({**piece, "sources": []}) == ["a layer piece must list its sources"]
+
+
+def test_a_piece_without_a_known_kind_is_invalid():
+    assert validate_piece({"kind": "folder", "id": "a" * 20}) == [
+        "piece kind must be one of area, static, series-grid, chunk"
+    ]
+
+
+def test_building_a_piece_checks_its_document(tmp_path, monkeypatch):
+    monkeypatch.setitem(SOURCES["glo30"], "attribution", "")
+
+    with pytest.raises(RuntimeError, match=r"Invalid piece.*missing attribution"):
+        build_scene(HASH_A, Area(NAIROBI), None, None, [TERRAIN], "T", tmp_path)
+
+    assert len(list((tmp_path / "pieces").iterdir())) == 1  # only the outline was published

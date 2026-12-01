@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { Window } from "happy-dom";
 import type { Map as MapLibreMap } from "maplibre-gl";
 
-import { routeFor } from "./scene-url.ts";
+import { requestBody, routeFor, sameTarget } from "./scene-url.ts";
 import { assertSameNode } from "./testing/dom-assert.ts";
 import type { AreaHit } from "./types.ts";
 
@@ -651,6 +651,78 @@ test("repick clears a build and a stale 503 never overwrites a newer run", async
   await assertLazySceneRetry();
 });
 
+test("opening a request link posts the request and enters the built scene", async (context) => {
+  const { panel, entered, posted } = await panelForLinks(context, { oldScene: false });
+  const request = { area: { type: "boundary" as const, id: "ovt:NAIROBI" }, layers: ["terrain"] };
+
+  await panel.openRequest(request, { time: "2020-02", entry: "replace" });
+
+  assert.deepEqual(posted, [request]);
+  assert.deepEqual(entered, ["s at 2020-02"]);
+});
+
+test("a scene id whose files are outdated is asked for again by its stored request", async (context) => {
+  const { panel, entered, posted } = await panelForLinks(context, { oldScene: true });
+
+  await panel.openScene("0123456789abcdef0123", { time: null, entry: "replace" });
+
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0], {
+    area: { type: "boundary", id: "ovt:NAIROBI" },
+    layers: ["terrain"],
+  });
+  assert.deepEqual(entered, ["s at null"]);
+});
+
+async function panelForLinks(context: TestContext, { oldScene }: { oldScene: boolean }) {
+  const window = new Window();
+  context.after(() => window.happyDOM.abort());
+  installBrowser(context, window);
+
+  const previousStyle = (globalThis as { getComputedStyle?: unknown }).getComputedStyle;
+  (globalThis as { getComputedStyle: unknown }).getComputedStyle = () => ({
+    getPropertyValue: () => "",
+  });
+  context.after(() => {
+    if (previousStyle) {
+      (globalThis as { getComputedStyle: unknown }).getComputedStyle = previousStyle;
+    } else {
+      delete (globalThis as { getComputedStyle?: unknown }).getComputedStyle;
+    }
+  });
+
+  const posted: unknown[] = [];
+  const stored = { area: { type: "boundary", id: "ovt:NAIROBI" }, layers: ["terrain"] };
+  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === "/api/layers") {
+      return Response.json({ request_step: "P1M", default: [], layers: [] });
+    }
+    if (url === "/api/scenes" && init?.method === "POST") {
+      posted.push(JSON.parse(init.body as string));
+      return Response.json({ id: "s", status: "done", bundle_url: "https://bundles.test/s" });
+    }
+    if (url.startsWith("/api/scenes/") && oldScene) {
+      return Response.json({ id: "old", status: "done", bundle_url: null, request: stored });
+    }
+
+    return Response.json({
+      id: "s",
+      version: "2.0",
+      area: { geometry_href: "area.geojson" },
+      data: { format: "zarr" },
+      layers: [],
+    });
+  });
+
+  const entered: string[] = [];
+  const map = { fitBounds() {}, getLayer() {}, getSource() {}, addSource() {}, addLayer() {} };
+  const panel = await createPanel(document.createElement("div"), map as unknown as MapLibreMap, {
+    enter: (scene, options) => entered.push(`${scene.id} at ${options.time}`),
+  });
+
+  return { panel, entered, posted };
+}
+
 async function assertDeferredSceneEntries(context: TestContext): Promise<void> {
   context.mock.method(globalThis, "fetch", async (url: string) => {
     if (url === "/api/layers") {
@@ -820,7 +892,7 @@ function lazySceneSource(): string {
 
 async function assertLazySceneRetry(): Promise<void> {
   const window = new Window({ url: "https://app.test/" });
-  const controller = { sceneId: () => "shared" };
+  const controller = { target: () => ({ kind: "id", id: "shared" }) };
   const imports = [
     Promise.reject(new Error("chunk failed")),
     Promise.resolve({ createSceneMode: () => controller }),
@@ -871,7 +943,7 @@ async function assertLazySceneBoundary(): Promise<void> {
     let followHistory = () => {};
 
     const controller = {
-      sceneId: () => "shared",
+      target: () => ({ kind: "id", id: "shared" }),
       enter() {},
       exit: () => exited++,
       showFullscreen: (tab: string | null) => shown.push(tab),
@@ -892,6 +964,8 @@ async function assertLazySceneBoundary(): Promise<void> {
       reportMapErrors() {},
       isSceneId: () => true,
       routeFor,
+      requestBody,
+      sameTarget,
       loadModule: () => {
         imports++;
 

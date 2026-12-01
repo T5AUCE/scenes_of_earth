@@ -10,8 +10,6 @@ import type {
 } from "./types";
 
 const SCENE_VERSION = "2.0";
-const V1_MANIFEST_FILE = "scene.json";
-const MANIFEST_FILE = "scene.v2.json";
 const SCENE_ID_CHARS = 20; // Must match ID_CHARS in soe/scene_request.py.
 const SCENE_ID_PATTERN = new RegExp(`^[0-9a-f]{${SCENE_ID_CHARS}}$`);
 
@@ -85,15 +83,11 @@ export const postScene = (body: SceneRequest) =>
   );
 
 /**
- * Loads a scene's manifest. The API still names the older scene.json as the bundle URL, so its
- * sibling manifest is read instead. Hrefs resolve against the manifest URL so the same code works
- * for /scenes/ now and R2 later.
+ * Loads a scene's manifest from its bundle URL. Hrefs resolve against the manifest URL so the
+ * same code works for /scenes/ now and R2 later.
  */
 export async function loadScene(bundleUrl: string): Promise<Scene> {
   const base = new URL(bundleUrl, location.href);
-  if (base.pathname.endsWith(`/${V1_MANIFEST_FILE}`)) {
-    base.pathname = base.pathname.slice(0, -V1_MANIFEST_FILE.length) + MANIFEST_FILE;
-  }
 
   const scene = await request<Scene>(base.href);
   if (scene.version !== SCENE_VERSION) {
@@ -154,7 +148,6 @@ async function request<T>(
 // The log names the bundle file so the next failure trace shows which request failed.
 function phaseForUrl(url: string) {
   if (url.includes("area.geojson")) return "area.geojson";
-  if (url.includes("scene.v2.json")) return "scene.v2.json";
   if (url.includes("scene.json")) return "scene.json";
   return "json";
 }

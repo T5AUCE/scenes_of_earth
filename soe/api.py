@@ -31,11 +31,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__, db
 from .areas import AreaError, display_preview
-from .bundle import JsonObject
+from .bundle import MANIFEST_FILE, JsonObject
 from .jobs import SceneJobs
+from .manifest import has_manifest
 from .piece_ids import ID_CHARS
 from .sample_areas import seed_sample_areas
-from .scene_request import default_layers, request_bounds
+from .scene_request import default_layers, posted_request, request_bounds
 from .sources import (
     DEFAULT_CUBES_DIR,
     REQUEST_STEP,
@@ -183,7 +184,8 @@ def create_app(
         return JSONResponse(scene_out(row), status_code)
 
     def scene_out(row: db.Record) -> JsonObject:
-        done = row["status"] == "done"
+        # A scene whose manifest is missing or of an older format is asked for again by its request.
+        has_bundle = row["status"] == "done" and has_manifest(scenes_dir, row["id"])
 
         return {
             "id": row["id"],
@@ -192,7 +194,8 @@ def create_app(
             "stage": row["stage"],
             "error": row["error"],
             "error_class": row["error_class"],
-            "bundle_url": f"{public}/{row['id']}/scene.json" if done else None,
+            "bundle_url": f"{public}/{row['id']}/{MANIFEST_FILE}" if has_bundle else None,
+            "request": posted_request(row["request_json"]),
         }
 
     @app.get("/api/scenes/{scene_id}", response_model=None)

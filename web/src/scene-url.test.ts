@@ -4,12 +4,18 @@ import { test } from "node:test";
 import {
   CHARTS_PARAM,
   chartsTokenFor,
+  requestBody,
+  requestUrl,
   routeFor,
+  sameTarget,
   sceneUrl,
+  targetOf,
+  targetUrl,
   timeForPrefix,
   withChartsToken,
 } from "./scene-url.ts";
 import { formatTime } from "./timeline.ts";
+import type { Scene } from "./types.ts";
 
 const id = "0123456789abcdef0123";
 
@@ -30,7 +36,7 @@ test("an address without a scene is the world view", () => {
 test("a scene link reads the time and ignores a malformed one", () => {
   assert.deepEqual(routeFor(`?scene=${id}&t=2026-03`, null), {
     kind: "scene",
-    id,
+    target: { kind: "id", id },
     time: "2026-03",
     panel: null,
     display: {
@@ -191,4 +197,131 @@ test("chart helpers preserve the other params and remove the token on request", 
 
   assert.ok(!removed.includes("charts"));
   assert.ok(removed.includes(`scene=${id}`));
+});
+
+const nairobi = {
+  area: "ovt:NAIROBI",
+  layers: ["chirps_monthly", "terrain"],
+  from: "2015-01",
+  to: "2015-06",
+};
+
+function sceneOf(area: { id: string } | null, period: { start: string; end: string } | null) {
+  return {
+    id,
+    area: { boundary: area },
+    layers: [{ id: "terrain" }, { id: "chirps_monthly" }],
+    period,
+  } as unknown as Scene;
+}
+
+test("a request link names the area, layers and months of the scene", () => {
+  assert.equal(
+    requestUrl(nairobi, "2015-03"),
+    "?area=ovt:NAIROBI&layers=chirps_monthly,terrain&from=2015-01&to=2015-06&t=2015-03",
+  );
+  assert.equal(
+    requestUrl(
+      { ...nairobi, layers: ["terrain"], from: null, to: null },
+      null,
+      "&off=terrain.contours",
+    ),
+    "?area=ovt:NAIROBI&layers=terrain&off=terrain.contours",
+  );
+});
+
+test("a request link reads back as the request that made it", () => {
+  const url = requestUrl(nairobi, "2015-03", "&as=chirps_monthly:dots");
+  const route = routeFor(url, null) as { target: unknown; time: string; display: { as: string } };
+
+  assert.deepEqual(route.target, { kind: "request", request: nairobi });
+  assert.equal(route.time, "2015-03");
+  assert.equal(route.display.as, "chirps_monthly:dots");
+});
+
+test("an area id that needs escaping survives the link", () => {
+  const request = { ...nairobi, area: "ovt:a b&c/d" };
+  const route = routeFor(requestUrl(request, null), null) as { target: { request: unknown } };
+
+  assert.deepEqual(route.target.request, request);
+});
+
+test("a request link without an area or layers is the world view", () => {
+  assert.deepEqual(routeFor("?layers=terrain", null), { kind: "world" });
+  assert.deepEqual(routeFor("?area=ovt:NAIROBI", null), { kind: "world" });
+  assert.deepEqual(routeFor("?area=ovt:NAIROBI&layers=terrain,../x", null), { kind: "world" });
+});
+
+test("a request link leaves out a malformed month and keeps the rest", () => {
+  const route = routeFor("?area=a&layers=terrain&from=2015-13&to=2015-06", null) as {
+    target: { request: { from: string | null; to: string | null } };
+  };
+
+  assert.equal(route.target.request.from, null);
+  assert.equal(route.target.request.to, "2015-06");
+});
+
+test("a scene id link wins over request parameters beside it", () => {
+  const route = routeFor(`?scene=${id}&area=a&layers=terrain`, null) as { target: unknown };
+
+  assert.deepEqual(route.target, { kind: "id", id });
+});
+
+test("a scene of a named area is linked by its request with the last month inclusive", () => {
+  const scene = sceneOf({ id: "ovt:NAIROBI" }, { start: "2015-01-01", end: "2015-07-01" });
+
+  assert.deepEqual(targetOf(scene), { kind: "request", request: nairobi });
+  assert.equal(
+    targetUrl(targetOf(scene), "2015-03"),
+    "?area=ovt:NAIROBI&layers=chirps_monthly,terrain&from=2015-01&to=2015-06&t=2015-03",
+  );
+});
+
+test("the last month of a period that ends in January is in the year before", () => {
+  const scene = sceneOf({ id: "a" }, { start: "2014-11-01", end: "2015-01-01" });
+
+  assert.equal((targetOf(scene) as { request: { to: string } }).request.to, "2014-12");
+});
+
+test("a scene without series has no months and a drawn scene is linked by its id", () => {
+  const terrainOnly = targetOf(sceneOf({ id: "a" }, null)) as { request: { from: null } };
+  const drawn = sceneOf(null, null);
+
+  assert.equal(terrainOnly.request.from, null);
+  assert.deepEqual(targetOf(drawn), { kind: "id", id });
+  assert.equal(targetUrl(targetOf(drawn), "2020-02"), `?scene=${id}&t=2020-02`);
+});
+
+test("the link of a scene opens the same scene", () => {
+  const scene = sceneOf({ id: "ovt:NAIROBI" }, { start: "2015-01-01", end: "2015-07-01" });
+  const route = routeFor(targetUrl(targetOf(scene), null), null) as { target: never };
+
+  assert.deepEqual(route.target, targetOf(scene));
+});
+
+test("targets are the same scene whatever order the layers are listed in", () => {
+  const first = { kind: "request", request: nairobi } as const;
+  const reordered = {
+    kind: "request",
+    request: { ...nairobi, layers: ["terrain", "chirps_monthly"] },
+  } as const;
+  const later = { kind: "request", request: { ...nairobi, to: "2015-07" } } as const;
+
+  assert.ok(sameTarget(first, reordered));
+  assert.ok(!sameTarget(first, later));
+  assert.ok(!sameTarget(first, { kind: "id", id }));
+  assert.ok(sameTarget({ kind: "id", id }, { kind: "id", id }));
+});
+
+test("a request link asks for a boundary scene with its months", () => {
+  assert.deepEqual(requestBody(nairobi), {
+    area: { type: "boundary", id: "ovt:NAIROBI" },
+    layers: ["chirps_monthly", "terrain"],
+    start: "2015-01",
+    end: "2015-06",
+  });
+  assert.deepEqual(requestBody({ ...nairobi, from: null, to: null }), {
+    area: { type: "boundary", id: "ovt:NAIROBI" },
+    layers: ["chirps_monthly", "terrain"],
+  });
 });

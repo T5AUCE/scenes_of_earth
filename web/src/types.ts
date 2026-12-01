@@ -51,7 +51,7 @@ export interface AreaHit {
 }
 
 export interface SceneRequest {
-  area: { type: "boundary"; id: string };
+  area: { type: "boundary"; id: string } | { type: "polygon"; geometry: unknown };
   start?: string; // omitted when no selected layer is time-varying
   end?: string;
   layers: string[];
@@ -65,7 +65,10 @@ export interface SceneStatus {
   stage?: string | null; // short text such as "Rain 2019-03"; may be missing or null
   error: string | null;
   error_class: string | null;
+  /** The manifest of a built scene, null while it is not built or its stored files are outdated. */
   bundle_url: string | null;
+  /** The body that asks for the same scene again. */
+  request?: SceneRequest;
 }
 
 /** A layer's stored grid, as the scene manifest describes it. */

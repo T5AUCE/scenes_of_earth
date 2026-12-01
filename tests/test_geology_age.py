@@ -1,7 +1,6 @@
 """Test the rock-age classes, the GSC ingest and the Geology age layer."""
 
 import io
-import json
 import subprocess
 import sys
 import urllib.request
@@ -13,11 +12,9 @@ import numpy as np
 import pandas as pd
 import pytest
 import rasterio
-import zarr
 from shapely.geometry import box
 
 from soe.areas import Area
-from soe.build import build_scene
 from soe.bundle import JsonObject, validate
 from soe.geology_age import (
     AGE_CLASSES,
@@ -43,7 +40,15 @@ from soe.ingest.geology_age import (
 from soe.sources import RealSource, SyntheticSource, make_registry
 from soe.sources.licences import SOURCES
 from soe.sources.lithology import LITHOLOGY_SOURCE_TAG
-from tests.helpers import BOUNDARY, HASH_A, NAIROBI, scene_id_of
+from tests.helpers import (
+    BOUNDARY,
+    HASH_A,
+    NAIROBI,
+    SceneArrays,
+    build_scene,
+    read_manifest,
+    scene_id_of,
+)
 
 SOURCE_RES_DEG = 0.5
 ROOT = Path(__file__).resolve().parent.parent  # repo root for the CLI subprocess
@@ -465,7 +470,7 @@ def test_geology_age_res_for_never_finer_than_the_native_cog(age_cubes_dir):
 def build_age_layer(tmp_path: Path, area: Area) -> JsonObject:
     registry = make_registry(SyntheticSource(geology_age=True))
     build_scene(HASH_A, area, None, None, [registry["geology_age"]], "Test", tmp_path)
-    return json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    return read_manifest(tmp_path / HASH_A)
 
 
 def test_geology_age_layer_is_valid_and_credits_the_survey_and_the_colours(tmp_path):
@@ -494,7 +499,7 @@ def test_geology_age_notice_states_scale_accuracy_dating_and_generalisation(tmp_
 
 def test_geology_age_keeps_only_known_classes_and_zero_outside_the_area(tmp_path):
     build_age_layer(tmp_path, Area(NAIROBI, BOUNDARY))
-    root = zarr.open_group(str(tmp_path / HASH_A / "data.zarr"), mode="r")
+    root = SceneArrays(tmp_path / HASH_A)
     classes = root["geology_age/class"][...]
     mask = root["geology_age/mask"][...]
     valid = {0, *(entry["value"] for entry in AGE_CLASSES)}

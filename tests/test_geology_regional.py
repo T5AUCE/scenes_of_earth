@@ -1,6 +1,5 @@
 """Test the regional geology patchwork: name tables, compositing, provenance and notices."""
 
-import json
 import logging
 import struct
 from pathlib import Path
@@ -9,13 +8,11 @@ import numpy as np
 import pytest
 import rasterio
 import shapely
-import zarr
 from rasterio.transform import from_origin
 from shapely.errors import GEOSException
 from shapely.geometry import box
 
 from soe.areas import Area
-from soe.build import build_scene
 from soe.bundle import validate
 from soe.geology_age import AGE_VALUES
 from soe.geology_regional import (
@@ -72,7 +69,15 @@ from soe.ingest.geology_regional import (
 )
 from soe.sources import RealSource, SyntheticSource, make_registry
 from soe.sources.licences import SOURCES
-from tests.helpers import BOUNDARY, HASH_A, NAIROBI, scene_id_of
+from tests.helpers import (
+    BOUNDARY,
+    HASH_A,
+    NAIROBI,
+    SceneArrays,
+    build_scene,
+    read_manifest,
+    scene_id_of,
+)
 
 SWITZERLAND = (5.9, 45.8, 10.5, 47.8)  # in the IGME5000 and EGDI footprints
 KENYA = (33.9, -4.7, 41.9, 5.0)  # outside every regional footprint
@@ -836,13 +841,13 @@ def test_unknown_regional_source_is_refused(tmp_path):
         ingest_geology_regional(tmp_path, "atlantis")
 
 
-def build_age_scene(cubes: Path, area: Area, scenes: Path) -> tuple[dict, zarr.Group]:
-    """Build the age layer over area and return its scene.json and Zarr root."""
+def build_age_scene(cubes: Path, area: Area, scenes: Path) -> tuple[dict, SceneArrays]:
+    """Build the age layer over area and return its manifest and arrays."""
     registry = make_registry(RealSource(cubes_dir=cubes))
     build_scene(HASH_A, area, None, None, [registry["geology_age"]], "T", scenes)
-    doc = json.loads((scenes / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(scenes / HASH_A)
 
-    return doc, zarr.open_group(str(scenes / HASH_A / "data.zarr"), mode="r")
+    return doc, SceneArrays(scenes / HASH_A)
 
 
 def canada_age_source() -> dict:

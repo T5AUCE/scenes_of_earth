@@ -1,4 +1,4 @@
-"""Validate and write scene raster layers with their statistics and provenance."""
+"""Read layer rasters and write their arrays with the provenance of each cell."""
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -10,26 +10,20 @@ import zarr
 from rasterio.transform import Affine
 from shapely.geometry.base import BaseGeometry
 
-from .areas import AreaError
 from .bundle import JsonObject
 from .geology_regional import CODE_MEANINGS, CODE_VALUES
-from .plan import MASK_INSIDE, LayerPlan, Plan
+from .plan import LayerPlan
 from .sources.datasets import (
     FROM_FALLBACK,
     FROM_MAIN,
-    SOURCE_ROLE,
-    STOP_COUNT,
-    TOP_PERCENTILE,
-    Dataset,
     FilledStep,
     Role,
     SeriesDataset,
     StaticDataset,
 )
 from .sources.geology import PROVENANCE_ROLE
-from .statistics import AreaSeriesAccumulator
 from .terrain_cache import is_cached, read_cached
-from .zarr_encoding import COMPRESSION, encode_values
+from .zarr_encoding import COMPRESSION
 
 ProgressCallback = Callable[[float, str | None], None]  # build fraction done 0-1, stage text
 LayerProgress = Callable[[float, str], None]  # the same for one layer: its fraction done, stage
@@ -44,60 +38,14 @@ TILE_SIZE_CELLS = 512
 UNIX_EPOCH = date(1970, 1, 1)
 MONTH_LABEL_CHARS = 7  # "YYYY-MM" of an ISO date, for stage texts
 
-# Publishing needs the final 5% of the progress bar.
+# Publishing the scene needs the final 5% of the progress bar.
 LAYERS_PROGRESS_SHARE = 0.95
 STATIC_BLOCK_COST = 1.0  # relative work, in rough seconds
 STATIC_CACHED_COST = 0.1  # a cache hit still costs the writing
-SERIES_STEP_COST = 0.2
-
-PERCENTILE_SAMPLES_PER_BATCH = 100_000
 
 
-def write_layers(
-    temp_dir: Path,
-    scene_plan: Plan,
-    datasets: list[Dataset],
-    cache_dir: Path,
-    progress: ProgressCallback,
-) -> tuple[dict[str, JsonObject], zarr.Group]:
-    """Validate statics before any bundle writer and write every layer reusing them."""
-    ordered = sorted(datasets, key=lambda dataset: dataset.time_varying)
-    costs = {
-        dataset.id: layer_cost(dataset, scene_plan.layers[dataset.id], cache_dir)
-        for dataset in ordered
-    }
-    shares = ProgressShares(progress, costs)
-    prefetched = _prefetch_statics(ordered, scene_plan, cache_dir, shares)
-    root = zarr.open_group(str(temp_dir / "data.zarr"), mode="w", zarr_format=3)
-    metadata = {}
-    for dataset in ordered:
-        layer_plan = scene_plan.layers[dataset.id]
-        layer_group = root.create_group(dataset.id)
-        write_coordinates_and_mask(layer_group, layer_plan)
-
-        if dataset.id in prefetched:
-            arrays, result = prefetched[dataset.id]
-
-            if not isinstance(dataset, StaticDataset):
-                raise TypeError(f"{dataset.id}: prefetched a non-static layer")
-
-            write_static_arrays(layer_group, dataset, layer_plan, arrays, result)
-            metadata[dataset.id] = result
-        elif isinstance(dataset, SeriesDataset):
-            metadata[dataset.id] = _write_time_series(
-                layer_group, dataset, layer_plan, shares.for_layer(dataset.id)
-            )
-        else:
-            raise TypeError(f"{dataset.id}: unknown dataset kind {type(dataset).__name__}")
-
-    return metadata, root
-
-
-def layer_cost(dataset: Dataset, layer_plan: LayerPlan, cache_dir: Path) -> float:
-    """Estimated work of writing a layer, in the unit of STATIC_BLOCK_COST."""
-    if isinstance(dataset, SeriesDataset):
-        return len(layer_plan.steps) * SERIES_STEP_COST
-
+def layer_cost(dataset: StaticDataset, layer_plan: LayerPlan, cache_dir: Path) -> float:
+    """Estimated work of writing a static layer, in the unit of STATIC_BLOCK_COST."""
     read_geometry = _read_geometry(dataset, layer_plan)
     if is_cached(dataset, layer_plan.bbox, layer_plan.res, cache_dir, read_geometry):
         return STATIC_CACHED_COST
@@ -130,23 +78,6 @@ class ProgressShares:
             self._progress(self._reported, stage)
 
         return report
-
-
-def _prefetch_statics(
-    ordered: list[Dataset], scene_plan: Plan, cache_dir: Path, shares: ProgressShares
-) -> dict[str, tuple[dict[str, np.ndarray], JsonObject]]:
-    """Read static rasters and validate their summaries before any bundle writer runs."""
-    prefetched = {}
-    for dataset in ordered:
-        if not isinstance(dataset, StaticDataset):
-            continue
-
-        layer_plan = scene_plan.layers[dataset.id]
-        prefetched[dataset.id] = read_static_dataset(
-            dataset, layer_plan, cache_dir, shares.for_layer(dataset.id)
-        )
-
-    return prefetched
 
 
 def read_static_dataset(
@@ -264,82 +195,6 @@ def role_attributes(spec: Role) -> JsonObject:
         **{key: value for key, value in labels.items() if value},
         "scale_factor": spec.scale,
         "add_offset": spec.offset,
-    }
-
-
-def _write_time_series(
-    layer_group: zarr.Group, dataset: SeriesDataset, layer_plan: LayerPlan, progress: LayerProgress
-) -> JsonObject:
-    """Write a time series in batches and return its display and area statistics."""
-    steps = layer_plan.steps
-    step_count = len(steps)
-    spec = dataset.roles["value"]
-    area_mask = layer_plan.mask == MASK_INSIDE
-    stored_mask = layer_plan.mask != 0
-
-    write_time_coordinate(layer_group, steps)
-    series = create_time_array(layer_group, dataset, spec, layer_plan)
-    statistics = _StatisticsAccumulator()
-    area_accumulator = AreaSeriesAccumulator(layer_plan.area_weights, dataset.fallback is not None)
-    provenance = Provenance(area_mask, stored_mask, step_count)
-    worker_count = choose_worker_count(layer_plan)
-
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        for batch_start in range(0, step_count, BATCH_SIZE):
-            batch_steps = steps[batch_start : batch_start + BATCH_SIZE]
-            raster_batch, filled_batch = read_batch(executor, dataset, layer_plan, batch_steps)
-
-            statistics.add(raster_batch, area_mask)
-            # Area means use decoded values before packing, so quantizing never shapes them.
-            area_accumulator.add(raster_batch, filled_batch)
-            provenance.add(batch_start, raster_batch, filled_batch)
-
-            encoded_batch = encode_values(
-                np.where(stored_mask, raster_batch, np.nan),
-                spec.dtype,
-                spec.scale,
-                spec.offset,
-                spec.fill,
-            )
-            batch_end = batch_start + len(batch_steps)
-            series[batch_start:batch_end] = encoded_batch
-
-            last_month = steps[batch_end - 1][:MONTH_LABEL_CHARS]
-            progress(batch_end / step_count, f"{dataset.title} {last_month}")
-
-    value_stats = statistics.finish()
-    return {
-        "stops": dataset.stops(value_stats, statistics.quantiles(STOP_COUNT)),
-        "stats": value_stats,
-        "area_series": area_accumulator.finish(),
-        **_write_provenance(layer_group, dataset, steps, provenance),
-    }
-
-
-def _write_provenance(
-    layer_group: zarr.Group, dataset: SeriesDataset, steps: list[str], provenance: "Provenance"
-) -> JsonObject:
-    """Write the `source` array when the fallback gave a value, and return the layer's notes."""
-    if dataset.fallback is None:
-        return {}
-
-    if provenance.fallback_used:
-        write_array(
-            layer_group,
-            SOURCE_ROLE.name,
-            provenance.codes(),
-            ["lat", "lon"],
-            {
-                **role_attributes(SOURCE_ROLE),
-                "flag_values": [FROM_MAIN, FROM_FALLBACK, FROM_MAIN | FROM_FALLBACK],
-                "flag_meanings": "main fallback main_and_fallback",
-            },
-            SOURCE_ROLE.fill,
-        )
-
-    return {
-        "fallback_used": provenance.fallback_used,
-        "notices": provenance.notices(dataset, steps),
     }
 
 
@@ -461,58 +316,6 @@ def _series_attributes(dataset: SeriesDataset, spec: Role) -> JsonObject:
         return role_attributes(spec)
 
     return {**role_attributes(spec), "cell_methods": f"time: {dataset.cell_method}"}
-
-
-class _StatisticsAccumulator:
-    """Accumulate unweighted display statistics and an approximate 98th percentile."""
-
-    def __init__(self) -> None:
-        self._random = np.random.default_rng(0)
-        self._samples = []
-        self._minimum = np.inf
-        self._maximum = -np.inf
-        self._value_sum = 0.0
-        self._value_count = 0
-
-    def add(self, raster_batch: np.ndarray, area_mask: np.ndarray) -> None:
-        """Accumulate valid values from one batch."""
-        values = raster_batch[:, area_mask]
-        values = values[np.isfinite(values)]
-
-        if values.size == 0:
-            return
-
-        self._minimum = min(self._minimum, values.min())
-        self._maximum = max(self._maximum, values.max())
-        self._value_sum += values.sum(dtype="float64")
-        self._value_count += values.size
-
-        # Per-batch sampling bounds memory but slightly overweights a short last batch.
-        self._samples.append(
-            self._random.choice(
-                values, min(values.size, PERCENTILE_SAMPLES_PER_BATCH), replace=False
-            )
-        )
-
-    def finish(self) -> dict[str, float]:
-        """Return unrounded display statistics or raise when no valid data exists."""
-        if self._value_count == 0:
-            raise AreaError("No valid data inside the area")
-
-        percentile_98 = np.percentile(np.concatenate(self._samples), TOP_PERCENTILE)
-        mean = self._value_sum / self._value_count
-
-        return {
-            "min": float(self._minimum),
-            "max": float(self._maximum),
-            "mean": float(mean),
-            "p98": float(percentile_98),
-        }
-
-    def quantiles(self, count: int) -> list[float]:
-        """Sample values at `count` evenly spaced percentiles from 0 to TOP_PERCENTILE."""
-        percentiles = np.linspace(0, TOP_PERCENTILE, count)
-        return np.percentile(np.concatenate(self._samples), percentiles).tolist()
 
 
 def choose_worker_count(layer_plan: LayerPlan) -> int:

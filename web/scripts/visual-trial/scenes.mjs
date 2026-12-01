@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { pickArea } from "./measure.mjs";
 
+const MANIFEST_VERSION = "2.0"; // scene.json of an older format is left out
 const BUILD_TIMEOUT_MS = 10 * 60 * 1000;
 const BUILD_POLL_MS = 1000;
 const RETRY_AFTER_FALLBACK_SECS = 5;
@@ -42,6 +43,8 @@ function existingScene(spot) {
     if (!fs.existsSync(file)) continue;
 
     const scene = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (scene.version !== MANIFEST_VERSION) continue;
+
     const boundary = scene.area.boundary;
     const sameArea = boundary?.id === spot.area || boundary?.name === spot.area;
     const hasLayers = spot.layers.every((id) => scene.layers.some((layer) => layer.id === id));

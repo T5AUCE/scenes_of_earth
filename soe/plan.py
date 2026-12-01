@@ -1,4 +1,4 @@
-"""Plan a scene by choosing each layer's grid window, aggregation factor, mask and time steps."""
+"""Plan the pieces of a scene by choosing each layer's grid window, aggregation factor and mask."""
 
 from collections.abc import Callable
 from copy import copy
@@ -15,15 +15,7 @@ from shapely.prepared import prep
 
 from .area_weights import area_weights
 from .areas import MAX_LONGITUDE_DEG, WORLD_WIDTH_DEG, Area, AreaError, unwrap
-from .sources import (
-    REQUEST_STEP,
-    SOURCE_ROLE,
-    Bbox,
-    CellSpan,
-    Dataset,
-    SeriesDataset,
-    request_range,
-)
+from .sources import SOURCE_ROLE, Bbox, CellSpan, Dataset
 from .sources.grid import WORLD_GRID
 
 MIN_CELLS = 25  # drawn shapes smaller than this are rejected
@@ -32,14 +24,14 @@ PAD_DEG = 0.5  # each layer's window is padded to at least this size
 PADDED_NOTICE = f"The map area was padded to at least {PAD_DEG} x {PAD_DEG} degrees for context."
 AREA_TOLERANCE = 1e-9  # relative; below this a clipped area counts as unchanged
 
-MAX_SOURCE_CELL_STEPS = 100_000_000  # summed over series before any read
-MAX_OUTPUT_BYTES = 50_000_000  # raw arrays after aggregation
+MAX_SOURCE_CELL_STEPS = 100_000_000  # source cells read for one year of a series layer
+MAX_OUTPUT_BYTES = 50_000_000  # raw arrays of a static layer
 MAX_YEAR_BYTES = 24_000_000  # raw arrays of one year of a series layer after aggregation
 YEAR_STEP_COUNT = 12  # series are budgeted and stored by whole years of monthly steps
 MAX_SERIES_RES_DEG = 0.4  # coarsest cell size a series may be averaged to
 RES_TOLERANCE_DEG = 1e-9
 
-LEGACY_EXTENT_DEG = 60  # scenes wholly within this latitude are planned as before 84N support
+LEGACY_EXTENT_DEG = 60  # datasets read by a scene wholly within this latitude stop at it
 
 MASK_INSIDE = 1
 MASK_RING = 2
@@ -58,7 +50,7 @@ class LayerPlan:
     factor: int  # block-mean aggregation of time-varying layers; 1 otherwise
     mask: np.ndarray  # uint8
     cells_inside: int
-    steps: list[str]  # ISO dates; empty for static layers
+    steps: list[str]  # ISO dates; empty until a chunk's own steps are set
     sources: list[dict]  # source dicts the layer reads, the main one first
     geometry: BaseGeometry  # outline clipped to this layer's coverage, in its grid frame
     area_weights: np.ndarray  # float64 cosine times covered fraction
@@ -68,20 +60,8 @@ class LayerPlan:
 
 
 @dataclass
-class Plan:
-    """The result of plan(), holding one LayerPlan per dataset and what the layers share."""
-
-    geometry: BaseGeometry  # the whole outline, including parts some layers do not cover
-    layers: dict[str, LayerPlan]  # dataset id -> LayerPlan
-    bbox: list[float]  # [W, S, E, N] around all layers
-    clipped: bool  # some layer lacks coverage of part of the outline
-    period: tuple[str, str] | None  # ISO dates (first day, day after the last); None without series
-    notices: list[str] = field(default_factory=list)
-
-
-@dataclass
 class _PlanCaches:
-    """Reused GeoJSON, ring grids and weights of one plan() call, so shared layers cost once."""
+    """Reused GeoJSON, ring grids and weights of one area, so layers sharing a grid cost once."""
 
     geojson: dict[int, dict] = field(default_factory=dict)
     rings: dict[tuple, tuple] = field(default_factory=dict)
@@ -97,70 +77,6 @@ class AreaPlan:
     beyond: bool  # reaches past the legacy extent; see beyond_legacy_extent
     notices: list[str]  # limits that come from the area's size
     caches: _PlanCaches  # grids and masks that layers with the same grid and coverage share
-
-
-def plan(area: Area, datasets: list[Dataset], start: str | None, end: str | None) -> Plan:
-    """Work out each layer's grid, mask and time steps, with an aggregation factor per series.
-
-    Raises AreaError if the request is refused. `start` and `end` (request periods, such as
-    'YYYY-MM') matter only to time-varying layers.
-    """
-    geometry = unwrap(area.geom)
-    _check_longitude_span(geometry)
-    beyond = beyond_legacy_extent(geometry)
-    if not beyond:
-        datasets = [_limited_to_legacy_extent(dataset) for dataset in datasets]
-
-    layer_geometries, layer_notices, shared_geometry, clipped = _clip_to_coverage(
-        geometry, datasets, beyond
-    )
-    # Below 60N the outline stays as clipped before, so the bundle bytes do not change.
-    outline = geometry if beyond else shared_geometry
-    windows, padded = _layer_windows(datasets, layer_geometries)
-    notices = [PADDED_NOTICE] if padded else []
-
-    series = [dataset for dataset in datasets if isinstance(dataset, SeriesDataset)]
-    period = request_range(start, end, REQUEST_STEP) if series else None
-    steps = {dataset.id: dataset.steps(*period) for dataset in series}
-    _check_steps_exist(steps)
-    _check_source_size(windows, steps)
-
-    caches = _PlanCaches()
-    notices += _small_area_notices(area, outline, caches)
-
-    budget_for_series = _budget_after_static_layers(datasets, windows, layer_geometries, caches)
-    factors = {}
-    if series:
-        factors, series_windows = _aggregation_factors(
-            series, windows, steps, budget_for_series, layer_geometries, caches
-        )
-        windows.update(series_windows)
-        _check_source_size(windows, steps)
-
-    layers = {
-        dataset.id: _layer_plan(
-            dataset,
-            layer_geometries[dataset.id],
-            windows[dataset.id],
-            factors.get(dataset.id, 1),
-            steps.get(dataset.id, []),
-            layer_notices[dataset.id],
-            caches,
-        )
-        for dataset in datasets
-    }
-    final_source_cells = sum(
-        layer.shape[0] * layer.shape[1] * layer.factor**2 * len(layer.steps)
-        for layer in layers.values()
-    )
-    if final_source_cells > MAX_SOURCE_CELL_STEPS:
-        raise AreaError(
-            "area and period are too large to read; choose a smaller area or fewer months"
-        )
-
-    bbox = _enclosing_bbox([*(layer.bbox for layer in layers.values()), list(geometry.bounds)])
-
-    return Plan(outline, layers, bbox, clipped, period, notices)
 
 
 def plan_area(area: Area) -> AreaPlan:
@@ -347,63 +263,6 @@ def _check_longitude_span(geometry: BaseGeometry) -> None:
         raise AreaError("area spans more than 180 degrees of longitude")
 
 
-def _clip_to_coverage(
-    geometry: BaseGeometry, datasets: list[Dataset], beyond: bool
-) -> tuple[dict[str, BaseGeometry], dict[str, list[str]], BaseGeometry, bool]:
-    """Clip the outline to each layer's coverage and to the coverage all layers share.
-
-    Also returns each layer's notices and whether any layer was clipped. One intersection
-    per distinct coverage keeps huge outlines fast while preserving exact edge contacts.
-    """
-    layer_geometries: dict[str, BaseGeometry] = {}
-    layer_notices: dict[str, list[str]] = {}
-    clipped = False
-    clips: dict[Bbox, BaseGeometry] = {}
-    outline_area = geometry.area
-    for dataset in datasets:
-        extent = _extent(dataset.coverage)
-        part = clips.get(extent)
-        if part is None:
-            part = geometry.intersection(shapely.box(*extent))
-            clips[extent] = part
-
-        if part.is_empty or part.area == 0:
-            raise AreaError(f"area is outside {dataset.title} coverage")
-
-        layer_notices[dataset.id] = []
-        if part.area < outline_area * (1 - AREA_TOLERANCE):
-            clipped = True
-            layer_notices[dataset.id].append(
-                f"Part of the area lies outside {dataset.title} coverage and has no data there."
-            )
-
-        layer_geometries[dataset.id] = part
-
-    if beyond:
-        shared_geometry = _shared_coverage_clip(geometry, clips)
-    else:
-        # Legacy scenes keep the old intersection order, so their bundles stay identical.
-        shared_geometry = geometry
-        for part in layer_geometries.values():
-            shared_geometry = shared_geometry.intersection(part)
-
-    if shared_geometry.is_empty or shared_geometry.area == 0:
-        raise AreaError("area is outside the coverage shared by the selected layers")
-
-    return layer_geometries, layer_notices, shared_geometry, clipped
-
-
-def _shared_coverage_clip(geometry: BaseGeometry, clips: dict[Bbox, BaseGeometry]) -> BaseGeometry:
-    """Clip the outline once to the rectangle all coverages share, reusing a cached clip."""
-    shared = _intersect_extents(list(clips))
-    if shared is None:
-        return shapely.GeometryCollection()
-    if shared in clips:
-        return clips[shared]
-
-    return geometry.intersection(shapely.box(*shared))
-
-
 def _intersect_extents(extents: list[Bbox]) -> Bbox | None:
     """Intersect coverage extents, or None when they share no area."""
     west = max(extent[0] for extent in extents)
@@ -421,19 +280,6 @@ def _extent(coverage: Bbox) -> Bbox:
     west, south, east, north = coverage
     is_global = (west, east) == (-MAX_LONGITUDE_DEG, MAX_LONGITUDE_DEG)
     return west, south, WORLD_WIDTH_DEG if is_global else east, north
-
-
-def _layer_windows(
-    datasets: list[Dataset], layer_geometries: dict[str, BaseGeometry]
-) -> tuple[dict[str, CellSpan], bool]:
-    """Anchor-grid cell window (c0, c1, r0, r1) of each layer, padded; and whether any was."""
-    windows = {}
-    padded = False
-    for dataset in datasets:
-        windows[dataset.id], was_padded = _layer_window(dataset, layer_geometries[dataset.id])
-        padded |= was_padded
-
-    return windows, padded
 
 
 def _layer_window(dataset: Dataset, geometry: BaseGeometry) -> tuple[CellSpan, bool]:
@@ -470,28 +316,6 @@ def _pad(
     return low, high
 
 
-def _check_steps_exist(steps: dict[str, list[str]]) -> None:
-    for dataset_id, dataset_steps in steps.items():
-        if not dataset_steps:
-            raise AreaError(f"{dataset_id} has no data in the requested period")
-
-
-def _check_source_size(windows: dict[str, CellSpan], steps: dict[str, list[str]]) -> None:
-    if _source_cells(windows, steps) > MAX_SOURCE_CELL_STEPS:
-        raise AreaError(
-            "area and period are too large to read; choose a smaller area or fewer months"
-        )
-
-
-def _source_cells(windows: dict[str, CellSpan], steps: dict[str, list[str]]) -> int:
-    # The cap measures native layer-cell steps, so it excludes auxiliary fallback reads.
-    return sum(
-        (c1 - c0) * (r1 - r0) * len(steps[dataset_id])
-        for dataset_id, (c0, c1, r0, r1) in windows.items()
-        if dataset_id in steps
-    )
-
-
 def _small_area_notices(area: Area, geometry: BaseGeometry, caches: _PlanCaches) -> list[str]:
     c0, c1, r0, r1 = WORLD_GRID.span(geometry.bounds)
     window_transform = WORLD_GRID.transform @ Affine.translation(c0, r0)
@@ -509,26 +333,6 @@ def _small_area_notices(area: Area, geometry: BaseGeometry, caches: _PlanCaches)
     return [
         f"This area is smaller than {MIN_CELLS} 0.05° cells (about 750 km2); values are coarse."
     ]
-
-
-def _budget_after_static_layers(
-    datasets: list[Dataset],
-    windows: dict[str, CellSpan],
-    geometries: dict[str, BaseGeometry],
-    caches: _PlanCaches,
-) -> int:
-    """Output bytes left for series; static layers have a fixed cost, so they are budgeted first."""
-    budget = MAX_OUTPUT_BYTES
-    for dataset in datasets:
-        if dataset.time_varying:
-            continue
-
-        budget -= _static_layer_bytes(dataset, geometries[dataset.id], windows[dataset.id], caches)
-
-    if budget < 0:
-        raise AreaError("the static layers alone exceed the size budget; choose a smaller area")
-
-    return budget
 
 
 def _static_layer_bytes(
@@ -683,54 +487,6 @@ def _layer_bytes(dataset: Dataset, grid_shape: tuple[int, int], step_count: int 
     return grid_shape[0] * grid_shape[1] * (step_count * bytes_per_step + static_bytes)
 
 
-def _aggregation_factors(
-    series: list[SeriesDataset],
-    windows: dict[str, CellSpan],
-    steps: dict[str, list[str]],
-    budget: int,
-    geometries: dict[str, BaseGeometry],
-    caches: _PlanCaches,
-) -> tuple[dict[str, int], dict[str, CellSpan]]:
-    """Block-mean factor of each series so all fit the budget, and the windows snapped to them.
-
-    The series with the finest output cells is coarsened first, so resolutions stay close.
-    """
-    factors = {dataset.id: 1 for dataset in series}
-    while True:
-        snapped = {
-            dataset.id: _snap_window(windows[dataset.id], factors[dataset.id]) for dataset in series
-        }
-        if _series_bytes(series, snapped, steps, factors, geometries, caches) <= budget:
-            return factors, snapped
-
-        finest = _finest_coarsenable(series, factors)
-        if finest is None:
-            raise AreaError(
-                f"area and period are too large even at {MAX_SERIES_RES_DEG:g} degree aggregation"
-            )
-
-        factors[finest.id] *= 2
-
-
-def _finest_coarsenable(
-    series: list[SeriesDataset], factors: dict[str, int]
-) -> SeriesDataset | None:
-    """The series with the finest output cells that can double its factor within the cap."""
-    max_res = MAX_SERIES_RES_DEG + RES_TOLERANCE_DEG
-    coarsenable = [
-        dataset for dataset in series if dataset.grid.res * factors[dataset.id] * 2 <= max_res
-    ]
-    return min(
-        coarsenable,
-        key=lambda dataset: (
-            dataset.grid.res * factors[dataset.id],
-            factors[dataset.id],
-            dataset.id,
-        ),
-        default=None,
-    )
-
-
 def _snap_window(window: CellSpan, factor: int) -> CellSpan:
     """Widen both cell ranges of a window outwards to multiples of `factor`."""
     c0, c1, r0, r1 = window
@@ -740,25 +496,6 @@ def _snap_window(window: CellSpan, factor: int) -> CellSpan:
 def _snap_range(low: int, high: int, factor: int) -> tuple[int, int]:
     """Widen [low, high) outwards to multiples of `factor`."""
     return low // factor * factor, -(-high // factor) * factor
-
-
-def _series_bytes(
-    series: list[SeriesDataset],
-    windows: dict[str, CellSpan],
-    steps: dict[str, list[str]],
-    factors: dict[str, int],
-    geometries: dict[str, BaseGeometry],
-    caches: _PlanCaches,
-) -> int:
-    """Output bytes of all series once each window is averaged over its factor x factor blocks."""
-    total_bytes = 0
-    for dataset in series:
-        _, grid_shape, _, _, _ = _ring_grid(
-            dataset, geometries[dataset.id], windows[dataset.id], factors[dataset.id], caches
-        )
-        total_bytes += _layer_bytes(dataset, grid_shape, len(steps[dataset.id]))
-
-    return total_bytes
 
 
 def _layer_plan(
@@ -809,16 +546,6 @@ def _layer_plan(
         dataset.coverage,
         notices,
     )
-
-
-def _enclosing_bbox(bboxes: list[list[float]]) -> list[float]:
-    """[W, S, E, N] around every given bbox."""
-    return [
-        min(bbox[0] for bbox in bboxes),
-        min(bbox[1] for bbox in bboxes),
-        max(bbox[2] for bbox in bboxes),
-        max(bbox[3] for bbox in bboxes),
-    ]
 
 
 def _cell_mask(

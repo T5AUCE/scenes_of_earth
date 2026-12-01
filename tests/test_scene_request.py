@@ -131,18 +131,6 @@ def test_changed_revision_after_recovery_gives_a_new_scene_id(
     assert second.scene_id != first.scene_id
 
 
-def polygon_scene_id(db_path: str, bounds: tuple[float, float, float, float]) -> str:
-    area = {"type": "polygon", "geometry": mapping(box(*bounds))}
-    registry = make_registry(SyntheticSource())
-    return prepare_scene(db_path, registry, request_body(area=area)).scene_id
-
-
-def test_polygon_crossing_60_north_gets_a_new_scene_id(db_path):
-    crossing = polygon_scene_id(db_path, (36, 58, 38, 62))
-
-    assert crossing != polygon_scene_id(db_path, (36, 58, 38, 60))
-
-
 def test_check_period_accepts_the_source_range_and_rejects_bad_ranges():
     check_period("1981-01", "2026-08", RAIN)
 
@@ -500,6 +488,17 @@ def test_area_too_large_for_one_year_of_a_layer_is_refused_before_any_read(db_pa
     with pytest.raises(AreaError, match="too large even at"):
         prepare_scene(db_path, make_registry(source), request_body())
 
+    assert source.reads == 0
+
+
+def test_country_sized_area_over_ten_years_is_prepared_without_any_read(db_path):
+    country = {"type": "polygon", "geometry": mapping(box(-125, 25, -66, 49))}
+    source = SyntheticSource()
+    request = request_body(area=country, start="2016-01", end="2025-12", layers=["chirps_monthly"])
+
+    prepared = prepare_scene(db_path, make_registry(source), request)
+
+    assert len(prepared.scene_id) == ID_CHARS
     assert source.reads == 0
 
 

@@ -3,7 +3,7 @@ import { getHealth, isSceneId } from "./api";
 import { createMap, reportMapErrors } from "./map";
 import { createPanel } from "./panel";
 import type { createSceneMode, SceneEntry } from "./scene-mode";
-import { routeFor } from "./scene-url";
+import { requestBody, routeFor, sameTarget } from "./scene-url";
 
 const map = createMap("map");
 const mapLoaded = new Promise<void>((resolve) => map.once("load", () => resolve()));
@@ -24,7 +24,7 @@ window.addEventListener("popstate", followHistory);
 showBackendStatus();
 maybeShowDevStats();
 
-// ?scene= comes from the address bar, so it is checked before it reaches a request.
+// The scene parameters come from the address bar, so they are checked before they reach a request.
 function openSharedScene(entry: SceneEntry) {
   const thisNavigation = ++navigation;
   const route = routeFor(location.search, history.state);
@@ -33,10 +33,12 @@ function openSharedScene(entry: SceneEntry) {
   Promise.all([panel, mapLoaded])
     .then(([ready]) => {
       if (thisNavigation !== navigation) return;
-      if (isSceneId(route.id)) {
-        const { time, display } = route;
-        return ready.openScene(route.id, { time, entry, display });
+      const { target, time, display } = route;
+      if (target.kind === "request") {
+        return ready.openRequest(requestBody(target.request), { time, entry, display });
       }
+
+      if (isSceneId(target.id)) return ready.openScene(target.id, { time, entry, display });
 
       ready.showStatus("The scene id in the address is not valid.");
     })
@@ -54,7 +56,10 @@ function followHistory() {
 
   const route = routeFor(location.search, history.state);
   if (route.kind === "world") return sceneMode?.exit();
-  if (route.id === sceneMode?.sceneId()) return sceneMode.showFullscreen(route.panel);
+  const open = sceneMode?.target();
+  if (sceneMode && open && sameTarget(open, route.target)) {
+    return sceneMode.showFullscreen(route.panel);
+  }
 
   openSharedScene("keep");
 }

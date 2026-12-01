@@ -1161,7 +1161,7 @@ def submit(
     path: Path | str,
     scene_id: str,
     request_json: str,
-    bundle_exists: bool,
+    manifest_exists: bool,
     max_active: int | None = None,
 ) -> tuple[Record, bool]:
     """Register a scene job; `scene_id` is the content hash.
@@ -1172,7 +1172,7 @@ def submit(
     with connect(path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = _select_scene(connection, scene_id)
-        start = _needs_build(row, bundle_exists)
+        start = _needs_build(row, manifest_exists)
         if start:
             _check_capacity(connection, max_active)
             _queue_scene(connection, scene_id, request_json, is_new=row is None)
@@ -1186,10 +1186,10 @@ def _select_scene(connection: sqlite3.Connection, scene_id: str) -> sqlite3.Row 
     return connection.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
 
 
-def _needs_build(row: sqlite3.Row | None, bundle_exists: bool) -> bool:
+def _needs_build(row: sqlite3.Row | None, manifest_exists: bool) -> bool:
     if row is None or row["status"] == "failed":
         return True
-    return row["status"] == "done" and not bundle_exists
+    return row["status"] == "done" and not manifest_exists
 
 
 def _check_capacity(connection: sqlite3.Connection, max_active: int | None) -> None:

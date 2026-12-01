@@ -1858,6 +1858,95 @@ test("a dirty editor holds the entry on browser back", () => {
   });
 });
 
+test("entering a scene of a named area publishes its request link and exposes its target", () => {
+  const harness = createHarness();
+  const replaced: string[] = [];
+  Object.assign(globalThis, {
+    history: {
+      state: null,
+      pushState() {},
+      replaceState(_state: unknown, _title: string, url: string) {
+        replaced.push(url);
+      },
+      back() {},
+    },
+  });
+  const named = {
+    ...SCENE,
+    area: { ...SCENE.area, boundary: { id: "ovt:NAIROBI" } },
+    layers: [{ id: "terrain" }],
+    period: null,
+  } as unknown as Scene;
+
+  harness.mode.enter(named, { time: null, entry: "replace", buildPanel: harness.buildPanel });
+
+  assert.deepEqual(replaced.at(-1), "?area=ovt:NAIROBI&layers=terrain");
+  assert.deepEqual(harness.mode.target(), {
+    kind: "request",
+    request: { area: "ovt:NAIROBI", layers: ["terrain"], from: null, to: null },
+  });
+});
+
+test("a kept old scene id entry is rewritten to the request link", () => {
+  const harness = createHarness();
+  const replaced: string[] = [];
+  Object.assign(globalThis, {
+    history: {
+      state: null,
+      pushState() {},
+      replaceState(_state: unknown, _title: string, url: string) {
+        replaced.push(url);
+      },
+      back() {},
+    },
+    location: {
+      pathname: "/",
+      search: "?scene=0123456789abcdef0123",
+      href: "http://localhost/?scene=0123456789abcdef0123",
+    },
+  });
+  const named = {
+    ...SCENE,
+    area: { ...SCENE.area, boundary: { id: "ovt:NAIROBI" } },
+    layers: [{ id: "terrain" }],
+    period: null,
+  } as unknown as Scene;
+
+  harness.mode.enter(named, { time: null, entry: "keep", buildPanel: harness.buildPanel });
+
+  assert.deepEqual(replaced.at(-1), "http://localhost/?area=ovt:NAIROBI&layers=terrain");
+});
+
+test("a kept entry that already reads the request link is left alone", () => {
+  const harness = createHarness();
+  const replaced: string[] = [];
+  Object.assign(globalThis, {
+    history: {
+      state: null,
+      pushState() {},
+      replaceState(_state: unknown, _title: string, url: string) {
+        replaced.push(url);
+      },
+      back() {},
+    },
+    location: {
+      pathname: "/",
+      search: "?area=ovt:NAIROBI&layers=terrain",
+      href: "http://localhost/?area=ovt:NAIROBI&layers=terrain",
+    },
+  });
+  const named = {
+    ...SCENE,
+    area: { ...SCENE.area, boundary: { id: "ovt:NAIROBI" } },
+    layers: [{ id: "terrain" }],
+    period: null,
+  } as unknown as Scene;
+
+  harness.mode.enter(named, { time: null, entry: "keep", buildPanel: harness.buildPanel });
+
+  assert.deepEqual(replaced, []);
+});
+
 test("complete urls keep time display and panel at the exact boundary", async () => {
   const { isCompleteUrlOversized } = await import("./charts/state.ts");
   const { sceneUrl, withChartsToken } = await import("./scene-url.ts");

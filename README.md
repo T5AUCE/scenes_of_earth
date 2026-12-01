@@ -4,9 +4,9 @@
 
 Scenes of Earth is an open-source web application for exploring and sharing climate and geographic data through special interactive maps known as **scenes**, that serve as highly configurable sandboxes for environmental datasets. Users can choose to select a country, state, county, city, or urban area, or draw their own region, then explore layers such as rainfall, temperature, terrain, and land cover (more to be added later) using editable layers and a time slider.
 
-Each saved scene combines a region, selected datasets, and a date range. Shareable URLs identify the scene and encode its viewing settings, allowing others to open and explore the same view. The aim is to support scientific communication by making environmental data easier to explore and discuss, while also attempting to promote interest and outreach simply through the innate visual beauty that it offers.
+Each saved scene combines a region, selected datasets, and a date range. Shareable URLs name the area, layers and period of the scene (`?area=<id>&layers=<a,b>&from=YYYY-MM&to=YYYY-MM`) and encode its viewing settings, allowing others to open and explore the same view. Opening a link asks the backend for the scene, which is reused when it exists. The aim is to support scientific communication by making environmental data easier to explore and discuss, while also attempting to promote interest and outreach simply through the innate visual beauty that it offers.
 
-A FastAPI and SQLite backend prepares reusable scene bundles containing metadata (scene.json), geographic boundaries (area.geojson), and chunked arrays in Zarr v3 format (data.zarr). The browser reads completed bundles directly. Each bundle has a content-based ID and remains unchanged after publication, allowing it to be cached and reused.
+A FastAPI and SQLite backend builds reusable pieces (the area outline in `area.geojson`, one Zarr v3 store of `data.zarr` per layer grid, and one per layer and calendar year) and a small manifest (`scene.json`) that names the pieces a scene reads. The browser reads the manifest and then the pieces directly. Each piece and manifest has a content-based ID and remains unchanged after publication, so scenes of the same area share pieces and a new layer or period builds only the pieces it lacks.
 
 Planned features and hosting: [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -47,6 +47,9 @@ API: `GET /api/health`, `GET /api/layers` (per layer: id, title, kind, units, co
 `{"area": {"type": "boundary", "id": ...} | {"type": "polygon", "geometry": GeoJSON}, "start": "YYYY-MM",
 "end": "YYYY-MM", "layers": ["chirps_monthly", "terrain"], "title": ...}` and returns 202 (queued or running),
 200 (already built), 422 (refused, with a reason), 413, or 503 (queue full or data server unreachable; `Retry-After`).
+Scene status carries `bundle_url` (the manifest) once the scene is built, and `request`, the body that asks for the scene
+again, so a link that holds only a scene id can be reopened. A scene whose manifest is missing or of an older format
+reports no `bundle_url` and is built again by posting its `request`.
 `GET /api/areas/{id}` allows an hour of caching and JSON responses arrive gzipped, while bundle files skip
 compression so byte-range downloads stay exact.
 
@@ -327,7 +330,7 @@ maps now read GMNA, lowest priority, instead of the global base maps.
 
 - `area.bbox` is `[W, S, E, N]` with W < E always. A shape across the antimeridian is unwrapped into one frame, so E may be
   above 180 (up to 360) and `lon` arrays rise past 180, as MapLibre's `LngLatBounds` does. `area.geojson` is in the same frame.
-- `scene.json` is version 0.9 and the generator is 0.9.1. The top-level `period` (`start`, `end` exclusive, `step`; ISO dates) is the requested range,
+- `scene.json` is the manifest, version 2.0, and the generator is 0.9.1. Each layer's `data.href` names the store of its piece, and a series lists `time.chunks`, the yearly stores that hold its steps (`href`, the scene step it `first` holds, its `count` of steps and the `offset` of the first one in the store). The top-level `period` (`start`, `end` exclusive, `step`; ISO dates) is the requested range,
   or `null` for a scene without series. Each layer has its own `grid` (crs, bbox, res, nx, ny; `aggregation` for series), `mask`,
   `coverage`, `time` (`step` as an ISO 8601 duration, `end` = the day after the last step's period, `method` = how a step summarises
   its period (`sum`, `mean`, `point`, `max`), `count`, explicit `values`, or `null` for static layers) and
@@ -359,7 +362,7 @@ maps now read GMNA, lowest priority, instead of the global base maps.
   `time.count` entries aligned with `time.values`. Means accumulate in float64 from finite decoded source values before
   packing and keep full precision, so values that differ only below packing precision stay different after serialization.
   A 480-step rainfall plus temperature `scene.json` is about 86 kB. A later daily-scale table would live beside the bundle
-  with bundle-relative paths and no new API or database. Bundles are published atomically with `scene.json` last.
+  with bundle-relative paths and no new API or database. A scene is published by one atomic rename of its `scene.json` after all its pieces are published.
 - Terrain carries `distribution` with `statistic` `quantiles`, the same weights, `percent` 1, 101 nondecreasing `values`,
   exact `min`/`max`/`mean`, `valid_fraction` and `reference_values`. Quantiles follow the inverse empirical curve with exact
   endpoints and no interpolation, so the median is `values[50]` and `stats` mirrors the distribution with `p2` as `values[2]`
@@ -442,9 +445,8 @@ maps now read GMNA, lowest priority, instead of the global base maps.
 - Terrain reads are cached in `SCENES_DIR/.cache/` (keyed by dataset, source versions, bbox, res and soe version), so
   rebuilding an area with other layers or dates does not read the tiles again. Deleting the folder is always safe, and it
   is the way to clear files that older versions left behind.
-- Format 0.9 keeps the real-data ring with `area_series` and `distribution` and the Overture boundary fields, and replaces the borders file with the `border_runs` of `area.geojson`. Generator 0.9.1 and the bundle format
-  both enter the scene id, so new requests cannot reuse older bundles and old terrain caches are not reused. Build a new scene
-  rather than replacing an immutable bundle in place. The viewer rejects older formats with a prompt to pick the area again.
+- Format 2.0 keeps the real-data ring with `area_series` and `distribution` and the Overture boundary fields, and the `border_runs` of `area.geojson`. Statistics, stops, area means and notices cover the requested months only and are merged from the per-step statistics that each year's piece keeps. Each piece carries its own sources and notices in `piece.json`, so it is credited when fetched alone.
+  The generator and piece format enter the piece ids, so new requests cannot reuse older pieces. A scene whose `scene.json` is of an older format is not served and is built again from its stored request. The viewer rejects other formats with a prompt to pick the area again.
 - Contours use `maplibre-contour` (BSD-3-Clause) for labels only, with a fixed global nested
   10–2000 m ladder and statistics-selected bold heights. The GPU layer draws the lines from
   the same DEM textures as the relief. New tiers fade in over one zoom level. Geometry stops

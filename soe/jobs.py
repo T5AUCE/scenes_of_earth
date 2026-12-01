@@ -1,4 +1,4 @@
-"""Queue validated scene requests, build their bundles in a small pool and record each status."""
+"""Queue validated scene requests, build their pieces in a small pool and record each status."""
 
 import json
 import logging
@@ -7,18 +7,15 @@ from pathlib import Path
 
 from . import db
 from .areas import Area, AreaError
-from .build import SourceChanged, build_scene
-from .layer_writer import ProgressCallback
-from .manifest import make_manifest
+from .manifest import has_manifest, make_manifest, write_manifest
 from .piece_store import PieceStore
-from .plan import plan, scene_datasets
+from .plan import scene_datasets
 from .recipe import SceneRecipe
-from .scene_pieces import build_pieces, record_pieces
+from .scene_pieces import SourceChanged, build_pieces, record_pieces
 from .scene_request import current_recipe, prepare_scene, resolve_area
 from .sources import Dataset, Registry
 
 PROGRESS_STEP = 0.02  # fraction of the build; smaller moves are not written to the database
-PIECES_PROGRESS_SHARE = 0.7  # the rest goes to the v1 bundle that the viewer still reads
 
 log = logging.getLogger("soe")
 
@@ -49,9 +46,13 @@ class SceneJobs:
         any data is read.
         """
         prepared = prepare_scene(self._db_path, self._registry, body)
-        bundle_exists = (self._scenes_dir / prepared.scene_id / "scene.json").exists()
+        manifest_exists = has_manifest(self._scenes_dir, prepared.scene_id)
         row, start_build = db.submit(
-            self._db_path, prepared.scene_id, prepared.request_json, bundle_exists, self._max_queue
+            self._db_path,
+            prepared.scene_id,
+            prepared.request_json,
+            manifest_exists,
+            self._max_queue,
         )
         if start_build:
             self._executor.submit(self._run, prepared.scene_id)
@@ -80,29 +81,14 @@ class SceneJobs:
         recipe = _unchanged_recipe(scene_id, request, area, layers)
         recorder = _ProgressRecorder(self._db_path, scene_id)
 
-        # The v1 bundle keeps its scene-wide size limits, so a refused request fails before reads.
-        scene_plan = plan(area, scene_datasets(area, layers), request["start"], request["end"])
-
         # Existing pieces are recorded first, so a sweep cannot delete them during the build.
         record_pieces(self._db_path, scene_id, recipe, self._store)
-        build_pieces(recipe, area, self._store, _share_of(recorder, 0, PIECES_PROGRESS_SHARE))
+        build_pieces(recipe, area, self._store, recorder)
         record_pieces(self._db_path, scene_id, recipe, self._store)
         _unchanged_recipe(scene_id, request, area, layers)
         manifest = make_manifest(recipe, request["title"], area, self._store)
 
-        # The viewer still opens one store per scene, so the v1 bundle is built beside the manifest.
-        size = build_scene(
-            scene_id,
-            area,
-            request["start"],
-            request["end"],
-            layers,
-            request["title"],
-            self._scenes_dir,
-            _share_of(recorder, PIECES_PROGRESS_SHARE, 1 - PIECES_PROGRESS_SHARE),
-            manifest=manifest,
-            scene_plan=scene_plan,
-        )
+        size = write_manifest(self._scenes_dir, manifest)
         db.update_scene(
             self._db_path,
             scene_id,
@@ -126,11 +112,6 @@ def _unchanged_recipe(
         raise SourceChanged("The data changed after the scene was prepared")
 
     return recipe
-
-
-def _share_of(progress: ProgressCallback, start: float, share: float) -> ProgressCallback:
-    """A progress callback that reports its 0-1 fractions as `share` of the whole, from `start`."""
-    return lambda fraction, stage: progress(start + share * fraction, stage)
 
 
 class _ProgressRecorder:

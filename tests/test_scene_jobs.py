@@ -1,4 +1,4 @@
-"""Test that a scene job builds missing pieces once, keeps the v1 bundle and tracks piece use."""
+"""Test that a scene job builds missing pieces once, publishes the manifest and tracks piece use."""
 
 import json
 import threading
@@ -58,37 +58,50 @@ def count_writes(monkeypatch, name: str) -> list[str]:
     return calls
 
 
-def test_job_publishes_the_manifest_beside_the_v1_bundle_the_viewer_reads(app_parts):
+def test_job_publishes_the_manifest_as_the_only_file_of_the_scene(app_parts):
     client, tmp_path = app_parts
 
     done = request_scene(client)
 
     scene_dir = tmp_path / "scenes" / done["id"]
-    v1 = json.loads((scene_dir / "scene.json").read_text(encoding="utf-8"))
     manifest = json.loads((scene_dir / MANIFEST_FILE).read_text(encoding="utf-8"))
     assert done["status"] == "done"
-    assert v1["version"] == "1.0" and manifest["version"] == MANIFEST_VERSION
-    assert manifest["id"] == v1["id"] == done["id"]
-    assert validate(manifest, MANIFEST_VERSION) == []
-    assert validate(v1) == []
-    assert (scene_dir / "data.zarr" / "zarr.json").is_file()
+    assert done["bundle_url"] == f"/scenes/{done['id']}/scene.json"
+    assert [path.name for path in scene_dir.iterdir()] == [MANIFEST_FILE]
+    assert manifest["version"] == MANIFEST_VERSION and manifest["id"] == done["id"]
+    assert validate(manifest) == []
 
 
-def test_job_plans_the_scene_once(app_parts, monkeypatch):
+def test_a_scene_json_of_the_older_format_is_built_again_and_not_served(app_parts):
+    client, tmp_path = app_parts
+    done = request_scene(client)
+    scene_dir = tmp_path / "scenes" / done["id"]
+    (scene_dir / MANIFEST_FILE).write_text(json.dumps({"version": "1.0"}), encoding="utf-8")
+
+    status = client.get(f"/api/scenes/{done['id']}").json()
+
+    assert status["status"] == "done" and status["bundle_url"] is None
+
+    again = request_scene(client)
+
+    assert again["id"] == done["id"] and again["bundle_url"] is not None
+    assert json.loads((scene_dir / MANIFEST_FILE).read_text(encoding="utf-8"))["version"] == "2.0"
+
+
+def test_status_carries_the_request_that_asks_for_the_scene_again(app_parts):
     client, _ = app_parts
-    planned = []
-    real = jobs.plan
 
-    def spy(*args, **kwargs):
-        planned.append(args)
-        return real(*args, **kwargs)
+    done = request_scene(client)
 
-    monkeypatch.setattr(jobs, "plan", spy)
-    monkeypatch.setattr("soe.build.make_plan", lambda *args: pytest.fail("planned again"))
-
-    request_scene(client)
-
-    assert len(planned) == 1
+    request = done["request"]
+    assert request["area"]["type"] == "polygon"
+    assert request["layers"] == ["chirps_monthly", "esa_worldcover"]
+    assert (request["start"], request["end"], request["title"]) == (
+        "2015-01",
+        "2015-06",
+        "Drawn area",
+    )
+    assert client.post("/api/scenes", json=request).json()["id"] == done["id"]
 
 
 def test_manifest_hrefs_name_pieces_that_exist(app_parts):
@@ -168,7 +181,7 @@ def test_pieces_of_a_failed_job_are_recorded_so_the_sweep_can_remove_them(app_pa
     def fail(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(jobs, "build_scene", fail)
+    monkeypatch.setattr(jobs, "make_manifest", fail)
 
     failed = request_scene(client)
 

@@ -180,7 +180,7 @@ test("loadScene reads the 2.0 manifest, resolves piece hrefs and rejects format 
 
   assert.equal(
     fetched.mock.calls[0].arguments[0],
-    "https://example.test/scenes/example/scene.v2.json",
+    "https://example.test/scenes/example/scene.json",
   );
   assert.equal(loaded.version, "2.0");
   assert.equal(loaded.area.geometry_href, "https://example.test/scenes/pieces/area1/area.geojson");

@@ -1,11 +1,13 @@
 """Merge the pieces of a scene into its manifest, reading their JSON and almost no arrays.
 
-The manifest has the shape of scene.json 1.0, except that each layer names the piece that holds
-its arrays and a series lists the yearly chunks that hold its steps. Statistics, colour stops,
-area means and notices cover the requested steps only, merged from the per-step statistics
-that the chunks keep.
+The manifest is the scene's scene.json. Each layer names the piece that holds its arrays and a
+series lists the yearly chunks that hold its steps. Statistics, colour stops, area means and
+notices cover the requested steps only, merged from the per-step statistics that the chunks keep.
 """
 
+import json
+import os
+from pathlib import Path
 from typing import NamedTuple
 
 import zarr
@@ -13,6 +15,7 @@ import zarr
 from . import __version__
 from .areas import Area, unwrap
 from .bundle import (
+    MANIFEST_FILE,
     MANIFEST_VERSION,
     JsonObject,
     array_blocks,
@@ -24,7 +27,7 @@ from .bundle import (
 )
 from .bundle_validation import AREA_WEIGHTS_NAME, MASK_RULE
 from .piece_builders import GAPS_NAME
-from .piece_store import PIECES_DIR_NAME, STORE_NAME, PieceStore
+from .piece_store import PIECES_DIR_NAME, STORE_NAME, TEMP_DIR_NAME, PieceStore
 from .recipe import ChunkRecipe, LayerRecipe, SceneRecipe
 from .sources import FROM_FALLBACK, REQUEST_STEP, SOURCES, SeriesDataset
 from .step_statistics import merged_statistics, stop_quantiles
@@ -36,6 +39,37 @@ YEAR_COUNT_NOTE = " The count covers every month of the calendar years that the 
 class _CellCounts(NamedTuple):
     fallback: int  # cells that took a fallback value in any step
     missing: int  # cells that no source filled in some step
+
+
+def write_manifest(scenes_dir: Path | str, manifest: JsonObject) -> int:
+    """Publish the manifest as its scene's scene.json, replacing an older file, and return its size.
+
+    The file is written aside and renamed, so a reader sees the old file or the whole new one.
+    """
+    scenes_dir = Path(scenes_dir)
+    scene_dir = scenes_dir / manifest["id"]
+    scene_dir.mkdir(parents=True, exist_ok=True)
+
+    temp_path = scenes_dir / TEMP_DIR_NAME / f"scene-{manifest['id']}.json"
+    temp_path.parent.mkdir(exist_ok=True)
+    temp_path.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+    size = temp_path.stat().st_size
+    os.replace(temp_path, scene_dir / MANIFEST_FILE)
+
+    return size
+
+
+def has_manifest(scenes_dir: Path | str, scene_id: str) -> bool:
+    """Whether the scene has a manifest of the current format.
+
+    A scene.json of an older format counts as missing, so the scene is built again.
+    """
+    try:
+        manifest = json.loads((Path(scenes_dir) / scene_id / MANIFEST_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return False
+
+    return isinstance(manifest, dict) and manifest.get("version") == MANIFEST_VERSION
 
 
 def make_manifest(recipe: SceneRecipe, title: str, area: Area, store: PieceStore) -> JsonObject:
@@ -78,7 +112,7 @@ def make_manifest(recipe: SceneRecipe, title: str, area: Area, store: PieceStore
             land_source,
         ),
     }
-    problems = validate(manifest, MANIFEST_VERSION)
+    problems = validate(manifest)
     if problems:
         raise RuntimeError("Invalid manifest: " + "; ".join(problems))
 
@@ -168,7 +202,9 @@ def _merge_series(layer: LayerRecipe, document: JsonObject, store: PieceStore) -
     # The sources depend on the bbox the layer reads, and some datasets remember it for notices.
     sources = dataset.sources_for(document["grid"]["bbox"])
     cell_counts = _chunk_cell_counts(layer, store) if dataset.fallback is not None else None
-    fallback_used = cell_counts is not None and cell_counts.fallback > 0
+    fallback_used = cell_counts is not None and (
+        cell_counts.fallback > 0 or any(step["filled_stored"] for step in steps)
+    )
     stats = merged_statistics(steps)
     style = {**dataset.style, "stops": dataset.stops(stats, stop_quantiles(steps))}
 

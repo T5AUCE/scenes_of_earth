@@ -57,7 +57,7 @@ export async function createPanel(
 
   updateMonths();
 
-  return { openScene, showStatus, cancelOpen };
+  return { openScene, openRequest, showStatus, cancelOpen };
 
   function cancelOpen() {
     run++;
@@ -94,12 +94,18 @@ export async function createPanel(
     try {
       const sceneStatus = await getSceneStatus(id);
 
-      if (sceneStatus.status !== "done") {
+      // The files of this scene are gone or outdated, so its request builds it again.
+      if (sceneStatus.status === "done" && !sceneStatus.bundle_url && sceneStatus.request) {
+        await openRequest(sceneStatus.request, options);
+        return;
+      }
+
+      if (sceneStatus.status !== "done" || !sceneStatus.bundle_url) {
         status.textContent = `Scene ${id} is ${sceneStatus.status}.`;
         return;
       }
 
-      const scene = await loadScene(sceneStatus.bundle_url!);
+      const scene = await loadScene(sceneStatus.bundle_url);
 
       if (thisRun === run) await enterScene(scene, options, thisRun);
     } catch (error) {
@@ -120,6 +126,11 @@ export async function createPanel(
       return;
     }
 
+    await openRequest(captureRequest(), { time: null, entry: "push" });
+  }
+
+  /** Ask for the scene of a request, which is reused when built, and open it when it is done. */
+  async function openRequest(request: SceneRequest, options: EnterOptions) {
     build.disabled = true;
     status.textContent = "Starting build…";
     status.classList.add("busy");
@@ -128,7 +139,11 @@ export async function createPanel(
     let enteredScene = false;
 
     try {
-      const finished = await submitAndPoll(captureRequest, () => thisRun === run, showStatus);
+      const finished = await submitAndPoll(
+        () => request,
+        () => thisRun === run,
+        showStatus,
+      );
       if (!finished) return;
 
       if (finished.status === "failed") {
@@ -141,7 +156,7 @@ export async function createPanel(
       const scene = await loadScene(finished.bundle_url!);
 
       if (thisRun === run) {
-        await enterScene(scene, { time: null, entry: "push" }, thisRun);
+        await enterScene(scene, options, thisRun);
         enteredScene = true;
       }
     } catch (error) {

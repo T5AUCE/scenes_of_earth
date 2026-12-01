@@ -1,22 +1,20 @@
-"""Assemble scene.json from a plan and expose its contract validator."""
+"""Build the blocks that scene manifests share and expose the contract validators."""
 
-from . import __version__
 from .areas import Area
 
 # Existing importers must keep using bundle.validate and its contract names.
 from .bundle_validation import (
     COLOUR_PATTERN,
     MANIFEST_VERSION,
-    MASK_RULE,
     MIN_STOPS,
     STYLE_KINDS,
     JsonObject,
     _layer_sources,
     validate,
+    validate_piece,
 )
 from .land import border_min_zoom
-from .plan import LayerPlan, Plan
-from .sources import REQUEST_STEP, SOURCE_ROLE, SOURCES, STOP_COUNT, Dataset
+from .sources import SOURCE_ROLE, SOURCES, STOP_COUNT, Dataset
 
 __all__ = [
     "COLOUR_PATTERN",
@@ -25,76 +23,16 @@ __all__ = [
     "STOP_COUNT",
     "STYLE_KINDS",
     "validate",
+    "validate_piece",
 ]
 
-VERSION = "1.0"
-MANIFEST_FILE = "scene.v2.json"  # beside scene.json until the viewer reads manifests
+MANIFEST_FILE = "scene.json"  # the manifest of a scene, in the scene's own directory
 
 BOUNDARY_SOURCE_FIELDS = ("licence_url", "attribution", "citation", "modified")
 LAND_SOURCE = "osm_land"  # key in SOURCES of the land polygons that cut areas are made from
 LAND_LICENCE = "ODbL 1.0"
 LAND_CUT_NOTE = "intersected with OpenStreetMap land polygons"
 SYNTHETIC_DATA_CREDIT = "Data: synthetically generated, not real measurements"
-
-
-def make(
-    scene_id: str,
-    title: str,
-    area: Area,
-    plan: Plan,
-    datasets: list[Dataset],
-    info: dict[str, JsonObject],
-) -> JsonObject:
-    """Assemble scene.json from the plan, dataset metadata and per-layer build results."""
-    boundary = boundary_block(area) if area.named else None
-    static_layers_first = sorted(datasets, key=lambda dataset: dataset.time_varying)
-
-    layer_blocks = [
-        _layer_block(dataset, plan.layers[dataset.id], info[dataset.id])
-        for dataset in static_layers_first
-    ]
-
-    boundary_source = SOURCES[area.boundary["source"]] if area.named else None
-    land_source = land_block(area) if area.land_version else None
-    synthetic = any(dataset.synthetic for dataset in datasets)
-    layer_notices = [
-        note
-        for dataset in datasets
-        for note in plan.layers[dataset.id].notices + info[dataset.id].get("notices", [])
-    ]
-
-    return {
-        "version": VERSION,
-        "id": scene_id,
-        "title": title,
-        "generator": {"name": "soe", "version": __version__},
-        "area": {
-            "type": "boundary" if area.named else "polygon",
-            "boundary": boundary,
-            "crs": "EPSG:4326",
-            "bbox": plan.bbox,
-            "geometry_href": "area.geojson",
-            "clipped_to_coverage": plan.clipped,
-            **land_fields(area, land_source),
-        },
-        "period": _period_block(plan),
-        "layers": layer_blocks,
-        "data": {
-            "href": "data.zarr",
-            "format": "zarr v3, gzip, sharded series, consolidated metadata",
-        },
-        "notices": {"limits": plan.notices + layer_notices},
-        "credits": credits(layer_blocks, boundary_source, synthetic, land_source),
-    }
-
-
-def _period_block(plan: Plan) -> JsonObject | None:
-    """Return the requested period as ISO dates with an exclusive end, or None without series."""
-    if plan.period is None:
-        return None
-
-    start, end = plan.period
-    return {"start": start, "end": end, "step": REQUEST_STEP}
 
 
 def land_block(area: Area) -> JsonObject:
@@ -133,71 +71,6 @@ def boundary_block(area: Area) -> JsonObject:
             block["modified"] += f"; {LAND_CUT_NOTE}"
 
     return block
-
-
-def _layer_block(dataset: Dataset, layer_plan: LayerPlan, result: JsonObject) -> JsonObject:
-    """One layer of scene.json, from the dataset metadata, its plan and its build result."""
-    grid = {
-        "crs": "EPSG:4326",
-        "bbox": layer_plan.bbox,
-        "res": layer_plan.res,
-        "nx": layer_plan.shape[1],
-        "ny": layer_plan.shape[0],
-    }
-    sources = layer_plan.sources
-    if "used_sources" in result:
-        sources = result["used_sources"] or layer_plan.sources[:1]
-
-    layer = {
-        "id": dataset.id,
-        "title": dataset.title,
-        "units": dataset.units,
-        "time_varying": dataset.time_varying,
-        "source": dict(sources[0]),
-        "style": dict(dataset.style),
-        "coverage": list(layer_plan.coverage),
-        "grid": grid,
-        "mask": {
-            "path": f"{dataset.id}/mask",
-            "rule": MASK_RULE,
-            "cells_inside": layer_plan.cells_inside,
-        },
-        "time": None,
-        "arrays": array_blocks(dataset, result),
-    }
-
-    fallback_sources = sources[1:]
-    if result.get("fallback_used"):
-        fallback_sources = [*fallback_sources, dataset.fallback.source]
-
-    if fallback_sources:
-        layer["fallback_sources"] = [dict(source) for source in fallback_sources]
-
-    if dataset.time_varying:
-        grid["aggregation"] = layer_plan.factor
-        layer["style"]["stops"] = result["stops"]
-        layer["time"] = {
-            "step": dataset.step,
-            "end": dataset.period_end(layer_plan.steps[-1]),
-            "method": dataset.cell_method,
-            "count": len(layer_plan.steps),
-            "path": f"{dataset.id}/time",
-            "values": layer_plan.steps,
-        }
-
-    if "stats" in result:
-        layer["stats"] = result["stats"]
-
-    if "area_series" in result:
-        layer["area_series"] = result["area_series"]
-
-    if "distribution" in result:
-        layer["distribution"] = result["distribution"]
-
-    if dataset.tiles:
-        layer["tiles"] = dict(dataset.tiles)
-
-    return layer
 
 
 def array_blocks(dataset: Dataset, result: JsonObject) -> dict[str, JsonObject]:

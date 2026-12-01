@@ -7,7 +7,6 @@ from pathlib import Path
 
 from . import db
 from .areas import Area
-from .build import CACHE_DIR_NAME, SourceChanged
 from .layer_writer import LayerProgress, ProgressCallback, ProgressShares, layer_cost
 from .piece_builders import (
     write_area_piece,
@@ -15,7 +14,7 @@ from .piece_builders import (
     write_series_grid_piece,
     write_static_piece,
 )
-from .piece_store import PieceStore
+from .piece_store import CACHE_DIR_NAME, PieceStore
 from .plan import AreaPlan, LayerPlan, plan_area, plan_layer
 from .recipe import ChunkRecipe, LayerRecipe, SceneRecipe
 from .sources import SeriesDataset, StaticDataset
@@ -25,6 +24,10 @@ SERIES_GRID_COST = 0.1
 CHUNK_STEP_COST = 0.2
 
 Writer = Callable[[Path, LayerProgress], None]  # fills a piece's directory, reporting progress
+
+
+class SourceChanged(Exception):
+    """Local source data was replaced after the scene's id was made, so the id would be wrong."""
 
 
 @dataclass

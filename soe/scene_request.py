@@ -20,7 +20,7 @@ from . import db, land
 from .areas import Area, AreaError, clean_polygon, unwrap
 from .bundle import JsonObject
 from .piece_ids import Revision
-from .plan import PAD_DEG, beyond_legacy_extent, check_coverage, check_request_size, scene_datasets
+from .plan import PAD_DEG, check_coverage, check_request_size, scene_datasets
 from .recipe import SceneRecipe, chunk_steps, make_recipe, revision_key
 from .sources import (
     REQUEST_FORMATS,
@@ -40,7 +40,6 @@ DEFAULT_LAYERS = ["chirps_monthly", "terrain"]  # what a request without layers 
 DRAWN_AREA_TITLE = "Drawn area"
 MAX_TITLE_CHARS = 120
 
-HIGH_LATITUDE_ID_MARK = ":north-84"  # separates scenes that reach past 60 degrees latitude
 LAND_ID_MARK = ":land-"  # followed by the version of the land polygons the area was cut to
 NEIGHBOURS_ID_MARK = ":near-"  # followed by the revision of the boundaries around a cut area
 CLIP_METHOD_ID_MARK = ":clip-"  # followed by the method version that cut the area to land
@@ -48,6 +47,8 @@ LAND_CHANGED_MESSAGE = (
     "The land polygons or neighbouring boundaries changed while the scene was waiting; "
     "request the scene again."
 )
+
+AREA_SPEC_DERIVED = ("land", "clip", "neighbours")  # keys of a stored area spec made by the server
 
 REVISION_FRESH_SECS = 6 * 60 * 60  # reuse a revision without another source probe
 
@@ -97,6 +98,21 @@ def prepare_scene(db_path: Path | str, registry: Registry, body: bytes | str) ->
     }
 
     return PreparedScene(recipe.scene_id, json.dumps(request))
+
+
+def posted_request(request_json: str) -> JsonObject:
+    """A stored request as a body that a new request accepts, so a scene can be asked for again.
+
+    The land version, clip method and neighbour revision are left out because a new request
+    works them out again from the data it finds.
+    """
+    request = json.loads(request_json)
+    area = {key: value for key, value in request["area"].items() if key not in AREA_SPEC_DERIVED}
+    body = {"area": area, "layers": request["layers"], "title": request["title"]}
+    if request["start"] is not None:
+        body.update(start=request["start"], end=request["end"])
+
+    return body
 
 
 def _parse_body(body: bytes | str) -> JsonObject:
@@ -231,18 +247,12 @@ def request_bounds(dataset: SeriesDataset) -> tuple[str, str]:
 def _area_identity(requested: Area, area: Area) -> tuple[str, JsonObject]:
     """(id that changes when the geometry does, area spec stored in the job's request).
 
-    `requested` is the area as asked for and `area` is the same cut to land. An area reaching past
-    60 degrees latitude is marked so that its scene is rebuilt with the whole outline, while every
-    other area keeps the id of its existing bundle. An area cut to land also names the land
-    version, the clip method and the revision of the boundaries around it, so a new version of
-    the land polygons, a change to the clip method or a change to a neighbour renames the scene.
+    `requested` is the area as asked for and `area` is the same cut to land. An area cut to land
+    also names the land version, the clip method and the revision of the boundaries around it, so
+    a new version of the land polygons, a change to the clip method or a change to a neighbour
+    renames the scene.
     """
-    mark = HIGH_LATITUDE_ID_MARK if beyond_legacy_extent(area.geom) else ""
-    if area.land_version:
-        mark += LAND_ID_MARK + area.land_version
-        mark += CLIP_METHOD_ID_MARK + str(land.CLIP_METHOD_VERSION)
-        if area.neighbour_revision:
-            mark += NEIGHBOURS_ID_MARK + area.neighbour_revision
+    mark = _land_mark(area)
 
     if requested.named:
         boundary = requested.boundary
@@ -255,6 +265,18 @@ def _area_identity(requested: Area, area: Area) -> tuple[str, JsonObject]:
     geometry_hash = hashlib.sha256(requested.geom.wkb).hexdigest()
     spec = {"type": "polygon", "geometry": mapping(requested.geom)}
     return "poly:" + geometry_hash + mark, _with_land_version(spec, area)
+
+
+def _land_mark(area: Area) -> str:
+    """The id suffix naming the land version, clip method and neighbours, or empty."""
+    if not area.land_version:
+        return ""
+
+    mark = LAND_ID_MARK + area.land_version + CLIP_METHOD_ID_MARK + str(land.CLIP_METHOD_VERSION)
+    if area.neighbour_revision:
+        mark += NEIGHBOURS_ID_MARK + area.neighbour_revision
+
+    return mark
 
 
 def _with_land_version(spec: JsonObject, area: Area) -> JsonObject:

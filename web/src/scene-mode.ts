@@ -45,7 +45,15 @@ import { prefersReducedMotion } from "./reduced-motion";
 import { shiftLongitudes, worldShift } from "./render/mercator";
 import { flightDuration, flyIn, watchResize } from "./scene-camera";
 import type { SceneStore } from "./scene-store";
-import { sceneUrl, timeForPrefix, withChartsToken } from "./scene-url";
+import {
+  routeFor,
+  sameTarget,
+  targetOf,
+  targetUrl,
+  timeForPrefix,
+  type SceneTarget,
+  withChartsToken,
+} from "./scene-url";
 import type { AreaFeature, Bbox, DisplayTokens, Scene } from "./types";
 import {
   PANEL_TABS,
@@ -131,7 +139,7 @@ export interface SceneRoots {
 type Camera = { center: { lng: number; lat: number } | [number, number]; zoom: number };
 
 interface ActiveScene {
-  id: string;
+  target: SceneTarget;
   panel: ReturnType<typeof createScenePanel>;
   clock: SceneClock;
   syncLayers(layerIds: string[]): void;
@@ -150,7 +158,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
   let entryPanel: EntryPanel | undefined;
   let isSliding = false;
 
-  return { enter, exit, sceneId: () => current?.id ?? null, showFullscreen };
+  return { enter, exit, target: () => current?.target ?? null, showFullscreen };
 
   function enter(scene: Scene, { time: linkedTime, entry, display, buildPanel }: EnterOptions) {
     // A stale pick fit must not steer the new entry, so the camera freezes first.
@@ -167,7 +175,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     entryPanel = buildPanel;
 
     const cards = openColumn(scene, entry);
-    const clock = createSceneClock(scene.id);
+    const clock = createSceneClock(targetOf(scene));
 
     // A list holds the deferred call because the checker keeps a narrowed let at null.
     const pendingLayerIds: string[][] = [];
@@ -407,7 +415,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     const stopDocking = watchDocking(roots);
 
     return {
-      id: scene.id,
+      target: targetOf(scene),
       panel,
       clock,
       syncLayers(layerIds) {
@@ -856,7 +864,7 @@ function nativeRange(map: MapLibreMap, id: string) {
   return { id, minzoom: layer?.minzoom ?? 0, maxzoom: layer?.maxzoom ?? MAX_ZOOM, ref: layer };
 }
 
-function createSceneClock(sceneId: string) {
+function createSceneClock(target: SceneTarget) {
   let time: string | null = null;
   let label: string | null = null;
   let display = "";
@@ -881,11 +889,11 @@ function createSceneClock(sceneId: string) {
     },
 
     baseUrl() {
-      return sceneUrl(sceneId, label, display);
+      return targetUrl(target, label, display);
     },
 
     fullUrl() {
-      const base = sceneUrl(sceneId, label, display);
+      const base = targetUrl(target, label, display);
       if (!chartsToken) return base;
 
       return withChartsToken(base, chartsToken);
@@ -930,7 +938,8 @@ function createSceneClock(sceneId: string) {
       if (entry === "replace") history.replaceState(null, "", published.url);
 
       // The dialog is closed on entry, so a stale full-view state is dropped.
-      if (entry === "keep" && history.state?.panel) {
+      // A kept entry still reads its old address, so an old scene id becomes the request link.
+      if (entry === "keep" && (history.state?.panel || !isCurrentAddress(target))) {
         history.replaceState(null, "", published.url);
       }
 
@@ -1284,6 +1293,17 @@ function watchPageTheme(
 function pageBackground() {
   const style = getComputedStyle(document.documentElement);
   return style.getPropertyValue(PAGE_BACKGROUND_PROPERTY).trim();
+}
+
+// Whether the address names the open scene, so a kept old scene id link is rewritten.
+function isCurrentAddress(target: SceneTarget) {
+  try {
+    const route = routeFor(location.search, null);
+
+    return route.kind === "scene" && sameTarget(route.target, target);
+  } catch {
+    return true;
+  }
 }
 
 // Relative scene links resolve against the page, so history always holds complete URLs.

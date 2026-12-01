@@ -8,6 +8,8 @@ import json
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import groupby, pairwise
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
@@ -18,8 +20,7 @@ from shapely.geometry.base import BaseGeometry
 
 from . import __version__
 from .areas import Area, simplify_for_display, unwrap
-from .build import border_runs
-from .bundle import JsonObject
+from .bundle import JsonObject, validate_piece
 from .land import OUTLINE_PRECISION_DEG
 from .layer_writer import (
     BATCH_SIZE,
@@ -144,6 +145,54 @@ def _display_outline(area: Area) -> BaseGeometry:
     return simplify_for_display(unwrap(area.geom), OUTLINE_TOLERANCE_DEG)
 
 
+def border_runs(
+    outline: BaseGeometry, solid: BaseGeometry, disputed: BaseGeometry
+) -> list[list[int]]:
+    """The stretches of the written outline on land borders, as `[ring, first, last, disputed]`.
+
+    Rings are counted in the order `area.geojson` lists them, over its polygons in order and
+    within each polygon the exterior ring first and then its holes. `first` and `last` are
+    vertex indexes into that ring's coordinate array, `last` included and never below `first`, so
+    the run is `coordinates[first : last + 1]`. A run never passes the end of its ring, so a
+    border that crosses the ring's start becomes two runs. `disputed` is 1 for a border along a
+    disputed line and 0 otherwise. The coordinates are the ones written, so the run is found by
+    a segment between two outline vertices that the border lines also hold, after the same
+    rounding.
+    """
+    kinds = _border_segment_kinds(solid, disputed)
+    polygons = shapely.get_parts(outline)
+    rings = [ring for polygon in polygons for ring in (polygon.exterior, *polygon.interiors)]
+
+    runs = []
+    for ring_index, ring in enumerate(rings):
+        segments = pairwise(tuple(vertex) for vertex in ring.coords)
+        segment_kinds = [kinds.get(_segment_key(start, end)) for start, end in segments]
+        for kind, group in groupby(enumerate(segment_kinds), key=itemgetter(1)):
+            if kind is not None:
+                indexes = [index for index, _ in group]
+                runs.append([ring_index, indexes[0], indexes[-1] + 1, kind])
+
+    return runs
+
+
+def _border_segment_kinds(
+    solid: BaseGeometry, disputed: BaseGeometry
+) -> dict[tuple[tuple[float, ...], ...], int]:
+    """Each rounded border segment, keyed by its two vertices, with 1 when it is disputed."""
+    kinds = {}
+    for lines, kind in ((solid, 0), (disputed, 1)):
+        for line in shapely.get_parts(shapely.set_precision(lines, OUTLINE_PRECISION_DEG)):
+            for start, end in pairwise(tuple(vertex) for vertex in line.coords):
+                kinds[_segment_key(start, end)] = kind
+
+    return kinds
+
+
+def _segment_key(start: tuple[float, ...], end: tuple[float, ...]) -> tuple[tuple[float, ...], ...]:
+    """The segment's vertices in a fixed order, so either direction finds it."""
+    return tuple(sorted((start, end)))
+
+
 def _create_store(temp_dir: Path, dataset_id: str) -> tuple[zarr.Group, zarr.Group]:
     """The Zarr root of a piece, and the group of the layer inside it."""
     root = zarr.open_group(str(temp_dir / STORE_NAME), mode="w", zarr_format=3)
@@ -186,6 +235,10 @@ def _layer_document(layer_plan: LayerPlan) -> JsonObject:
 
 
 def _write_document(temp_dir: Path, document: JsonObject) -> None:
+    problems = validate_piece(document)
+    if problems:
+        raise RuntimeError("Invalid piece: " + "; ".join(problems))
+
     (temp_dir / DOCUMENT_NAME).write_text(json.dumps(document, indent=1), encoding="utf-8")
 
 

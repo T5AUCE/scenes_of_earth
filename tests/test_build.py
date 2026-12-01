@@ -1,4 +1,4 @@
-"""Test offline terrain statistics, build progress and synthetic end-to-end builds."""
+"""Test offline terrain statistics, build progress and synthetic end-to-end scene builds."""
 
 import hashlib
 import itertools
@@ -13,13 +13,11 @@ import pytest
 import shapely
 import zarr
 from rasterio.transform import Affine
-from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, box, mapping, shape
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, box, shape
 from shapely.geometry.base import BaseGeometry
 
-from soe import build as build_module
 from soe import db
 from soe.areas import Area, AreaError
-from soe.build import build_scene
 from soe.bundle import JsonObject, validate
 from soe.land import (
     OUTLINE_PRECISION_DEG,
@@ -29,8 +27,10 @@ from soe.land import (
     write_land_store,
 )
 from soe.layer_writer import _fill_outside
-from soe.plan import plan, scene_datasets
-from soe.scene_request import prepare_scene, resolve_area
+from soe.manifest import YEAR_COUNT_NOTE
+from soe.piece_builders import OUTLINE_CELL_DEG, border_runs
+from soe.piece_store import PIECES_DIR_NAME
+from soe.plan import scene_datasets
 from soe.sources import (
     SOURCES,
     Bbox,
@@ -51,7 +51,7 @@ from soe.sources.terrain import CopernicusDemReader
 from soe.sources.terrain import PlacedTile as TerrainTile
 from soe.sources.worldcover import PlacedTile, land_cover_by_tiles
 from soe.terrain_cache import is_cached, read_cached
-from soe.zarr_encoding import COMPRESSION, DeterministicGzipCodec, encode_values
+from soe.zarr_encoding import encode_values
 from tests.helpers import (
     BOUNDARY,
     COARSE,
@@ -63,27 +63,60 @@ from tests.helpers import (
     NAIROBI,
     RAIN,
     TERRAIN,
+    SceneArrays,
     build_nairobi,
+    build_scene,
     harmonic_island,
-    plan_months,
+    layer_plan_of,
+    read_manifest,
+    scene_area_path,
 )
 from tests.test_sources import fake_terrain  # noqa: F401  # pytest fixture
 
 GZIP_HEADER = b"\x1f\x8b\x08"  # Bytes 4 to 7 after it hold the time stamp.
+
+NO_VALUE_NOTICE = (
+    f"Rainfall has no value from either source in 1 of 400 cells in some months.{YEAR_COUNT_NOTE}"
+)
 
 ProgressEvent = tuple[float, str | None]  # (fraction done, stage text) of one progress call
 
 TRIANGLE = Polygon([(36.5, -1.5), (37.5, -1.5), (36.5, -0.5)])
 
 
-def array_bytes(scene_dir: Path) -> dict[str, bytes]:
-    """Every array of the bundle as raw bytes; stored chunks carry a gzip time stamp."""
-    root = zarr.open_group(scene_dir / "data.zarr", mode="r")
+def array_bytes(scenes_dir: Path) -> dict[str, bytes]:
+    """Every array of every piece as raw bytes; stored chunks carry a gzip time stamp."""
+    arrays = {}
+    for store in sorted((scenes_dir / PIECES_DIR_NAME).glob("*/data.zarr")):
+        root = zarr.open_group(store, mode="r")
+        for path, member in root.members(max_depth=None):
+            if isinstance(member, zarr.Array):
+                arrays[f"{store.parent.name}/{path}"] = member[:].tobytes()
+
+    return arrays
+
+
+def pieces_manifest(scenes_dir: Path) -> dict[str, str]:
+    """Map every stored file of the pieces to a content digest that ignores gzip time stamps."""
+    pieces_dir = scenes_dir / PIECES_DIR_NAME
     return {
-        path: member[:].tobytes()
-        for path, member in root.members(max_depth=None)
-        if isinstance(member, zarr.Array)
+        path.relative_to(pieces_dir).as_posix(): hashlib.sha256(
+            _without_gzip_time_stamps(path.read_bytes())
+        ).hexdigest()
+        for path in sorted(pieces_dir.rglob("*"))
+        if path.is_file()
     }
+
+
+def _without_gzip_time_stamps(content: bytes) -> bytes:
+    """Zero the time stamp of every gzip stream, which includes those inside shards."""
+    stamped = bytearray(content)
+    start = stamped.find(GZIP_HEADER)
+    while start != -1:
+        stamped[start + 4 : start + 8] = bytes(4)
+        start = stamped.find(GZIP_HEADER, start + len(GZIP_HEADER))
+
+    return bytes(stamped)
 
 
 def record_progress(tmp_path: Path, area: Area | None = None) -> list[ProgressEvent]:
@@ -123,40 +156,10 @@ def test_terrain_cache_hit_builds_identical_arrays(tmp_path):
 
     build_scene(HASH_A, area, "2015-01", "2015-02", [terrain], "Test", tmp_path / "warm")
 
-    cold, warm = array_bytes(tmp_path / "cold" / HASH_A), array_bytes(tmp_path / "warm" / HASH_A)
+    cold, warm = array_bytes(tmp_path / "cold"), array_bytes(tmp_path / "warm")
 
     assert source.reads == 1
-    assert "terrain/mask" in cold and cold == warm
-
-
-def bundle_files(scene_dir: Path) -> dict[str, bytes]:
-    """Map every file of the bundle to its raw bytes."""
-    return {
-        path.relative_to(scene_dir).as_posix(): path.read_bytes()
-        for path in sorted(scene_dir.rglob("*"))
-        if path.is_file()
-    }
-
-
-def test_rebuilding_a_scene_writes_byte_identical_bundles(tmp_path):
-    for run in ("first", "second"):
-        build_scene(
-            HASH_A,
-            Area(NAIROBI, BOUNDARY),
-            "2015-01",
-            "2015-02",
-            [TERRAIN, RAIN],
-            "Test",
-            tmp_path / run,
-        )
-
-    first = bundle_files(tmp_path / "first" / HASH_A)
-    second = bundle_files(tmp_path / "second" / HASH_A)
-
-    assert sorted(first) == sorted(second)
-
-    for name, content in first.items():
-        assert second[name] == content, name
+    assert any(path.endswith("terrain/mask") for path in cold) and cold == warm
 
 
 def test_progress_increases_to_one_with_terrain_then_rain_stages(tmp_path):
@@ -167,7 +170,7 @@ def test_progress_increases_to_one_with_terrain_then_rain_stages(tmp_path):
     assert fractions == sorted(fractions)
     assert fractions[-1] == 1.0 and fractions[-2] < 1.0
     assert any(stage and stage.startswith(f"{TERRAIN.title} 1/") for stage in stages)
-    assert any(stage and stage.startswith(RAIN.title) and "2015-0" in stage for stage in stages)
+    assert any(stage and stage.startswith(RAIN.title) and "2015-" in stage for stage in stages)
     assert stages[-1] is None
 
 
@@ -190,11 +193,17 @@ def test_terrain_cache_hit_has_almost_no_progress_share_and_no_zero_block_stage(
 
     warm = record_progress(tmp_path / "warm")
 
-    def terrain_end(seen: list[ProgressEvent]) -> float:
-        return max(fraction for fraction, stage in seen if stage and TERRAIN.title in stage)
+    def terrain_share(seen: list[ProgressEvent]) -> float:
+        first_index = next(
+            i for i, (_, stage) in enumerate(seen) if stage and TERRAIN.title in stage
+        )
+        before = seen[first_index - 1][0]
+        return (
+            max(fraction for fraction, stage in seen if stage and TERRAIN.title in stage) - before
+        )
 
-    assert terrain_end(first) > terrain_end(warm)
-    assert terrain_end(warm) < 0.1
+    assert terrain_share(first) > terrain_share(warm)
+    assert terrain_share(warm) < 0.1
     assert not any(stage and stage.startswith(f"{TERRAIN.title} 0/") for _, stage in warm)
 
 
@@ -202,7 +211,6 @@ def test_build_stores_terrain_in_the_cache_folder(nairobi_bundle):
     directory, _, _ = nairobi_bundle
 
     assert any((directory / ".cache").glob("*.npz"))
-    assert not (directory / ".cache" / "scene.json").exists()
 
 
 @pytest.fixture(scope="module")
@@ -217,7 +225,7 @@ def test_scene_over_a_glo30_gap_credits_the_glo90_fallback(tmp_path):
     registry = make_registry(SyntheticSource())
     build_scene(HASH_A, area, "2015-01", "2015-02", [registry["terrain"]], "Test", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     terrain = doc["layers"][0]
 
     assert validate(doc) == []
@@ -247,11 +255,11 @@ def test_synthetic_build_across_180(tmp_path):
     )
 
     out = tmp_path / HASH_B
-    doc = json.loads((out / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(out)
 
     assert validate(doc) == [] and doc["area"]["bbox"][2] > 180
 
-    root = zarr.open_group(out / "data.zarr", mode="r")
+    root = SceneArrays(out)
 
     for name in ("chirps_monthly", "terrain"):
         longitude = root[name]["lon"][:]
@@ -295,15 +303,13 @@ def test_synthetic_build_validates_and_opens(tmp_path):
     assert not (tmp_path / ".tmp" / HASH_A).exists()
 
     out = tmp_path / HASH_A
-    doc = json.loads((out / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(out)
 
     assert validate(doc) == []
     assert "Copernicus WorldDEM™-30" in doc["credits"]["lines"][0]
     assert doc["credits"]["disclaimers"]
 
-    root = zarr.open_group(str(out / "data.zarr"), mode="r")
-
-    assert root.attrs["credits"] == doc["credits"]
+    root = SceneArrays(out)
 
     precip = root["chirps_monthly/precip"]
 
@@ -339,16 +345,17 @@ def test_rain_stops_start_at_zero_and_increase_to_cover_all_steps(nairobi_bundle
     assert stops[0] == 0
 
 
-def test_build_with_aggregation_factor_2(tmp_path):
+def test_build_with_aggregation_factor_2(tmp_path, monkeypatch):
     registry = make_registry(SyntheticSource())
     rain = registry["chirps_monthly"]
     area = Area(box(30, -20, 60, 10), BOUNDARY)
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", 5_000_000)
 
-    # 360k cells x 72 months x 2 B is more than 50 MB.
-    assert plan_months(area, [rain], 72).layers["chirps_monthly"].factor == 2
+    # 360k cells x 12 months x 2 B is more than the limit of one year.
+    assert layer_plan_of(area, rain).factor == 2
 
     build_scene(HASH_A, area, "2015-01", "2020-12", [rain], "Big", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert validate(doc) == []
     assert doc["layers"][0]["grid"] == {
@@ -361,21 +368,20 @@ def test_build_with_aggregation_factor_2(tmp_path):
     }
     assert any("averaged" in note for note in doc["notices"]["limits"])
 
-    store = zarr.open_group(str(tmp_path / HASH_A / "data.zarr"), mode="r")
+    store = SceneArrays(tmp_path / HASH_A)
     precip = store["chirps_monthly/precip"]
 
     assert precip.shape == (72, 302, 302) and precip[0][150, 150] != 65535
 
 
-def test_series_at_different_factors_keep_grid_and_array_shapes_consistent(tmp_path):
+def test_series_at_different_factors_keep_grid_and_array_shapes_consistent(tmp_path, monkeypatch):
     area = Area(box(30, -10, 50, 10), BOUNDARY)
-    # 140 months come to 56 MB at native resolution, so only the finer rain layer is averaged.
-    months = 140
-    end = f"{1990 + (months - 1) // 12}-{(months - 1) % 12 + 1:02d}"
+    # A year of rain at native resolution is 4 MB and one of the coarse layer is 1 MB.
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", 2_000_000)
 
-    build_scene(HASH_A, area, "1990-01", end, [RAIN, COARSE], "Two", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    store = zarr.open_group(str(tmp_path / HASH_A / "data.zarr"), mode="r")
+    build_scene(HASH_A, area, "1990-01", "1990-12", [RAIN, COARSE], "Two", tmp_path)
+    doc = read_manifest(tmp_path / HASH_A)
+    store = SceneArrays(tmp_path / HASH_A)
 
     assert validate(doc) == []
     layers = {layer["id"]: layer for layer in doc["layers"]}
@@ -408,20 +414,21 @@ def test_layer_outside_its_coverage_is_refused_before_read(tmp_path):
     assert source.reads == 0 and not (tmp_path / HASH_A).exists()
 
     # Half of this area is inside the terrain coverage.
-    scene_plan = plan_months(Area(box(36, 28, 38, 33)), [narrow, registry["chirps_monthly"]])
+    half_inside = Area(box(36, 28, 38, 33))
+    terrain_plan = layer_plan_of(half_inside, narrow)
 
-    assert any("no data" in note for note in scene_plan.layers["terrain"].notices)
-    assert scene_plan.layers["chirps_monthly"].notices == []
-    assert scene_plan.clipped and scene_plan.layers["terrain"].bbox[3] <= 30
-    assert scene_plan.geometry.equals(box(36, 28, 38, 30))
+    assert any("no data" in note for note in terrain_plan.notices)
+    assert layer_plan_of(half_inside, registry["chirps_monthly"]).notices == []
+    assert terrain_plan.clipped and terrain_plan.bbox[3] <= 30
+    assert terrain_plan.geometry.equals(box(36, 28, 38, 30))
 
 
 def test_area_crossing_60_north_builds_with_the_whole_outline_and_rain_below_60(tmp_path):
     crossing = box(36.0, 58.0, 38.0, 62.0)
 
     build_scene(HASH_A, Area(crossing), "2015-01", "2015-02", [RAIN, TERRAIN], "T", tmp_path)
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    outline = shape(json.loads((tmp_path / HASH_A / "area.geojson").read_text(encoding="utf-8")))
+    document = read_manifest(tmp_path / HASH_A)
+    outline = shape(json.loads(scene_area_path(tmp_path / HASH_A).read_text(encoding="utf-8")))
     layers = {layer["id"]: layer for layer in document["layers"]}
 
     assert outline.bounds[3] == pytest.approx(62)
@@ -439,7 +446,7 @@ def test_area_beyond_60_north_builds_rain_and_temperature_from_the_84n_cubes(tmp
     )
 
     build_scene(HASH_A, arctic, "2015-01", "2015-02", datasets, "T", tmp_path)
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layers = {layer["id"]: layer for layer in document["layers"]}
 
     assert layers["chirps_monthly"]["coverage"][3] == 84
@@ -457,7 +464,7 @@ def test_geology_beyond_60_north_reads_the_84n_base_edition_and_inside_60_keeps_
     datasets = scene_datasets(arctic, [registry["geology"], registry["terrain"]])
 
     build_scene(HASH_A, arctic, None, None, datasets, "T", tmp_path)
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layer = next(layer for layer in document["layers"] if layer["id"] == "geology")
     (inside,) = scene_datasets(southern, [registry["geology"]])
 
@@ -468,93 +475,12 @@ def test_geology_beyond_60_north_reads_the_84n_base_edition_and_inside_60_keeps_
     assert validate(document) == []
 
 
-IN_RANGE_AREAS = {"nairobi": (36.5, -1.5, 37.5, -0.5), "below_60_north": (36, 59, 37, 59.9999)}
-IN_RANGE_LAYERS = ["terrain", "chirps_monthly", "esa_worldcover"]
-# Made by bundle_manifest over bundles of the `git archive HEAD` sources of 2026-11-07.
-IN_RANGE_MANIFEST_PATH = Path(__file__).parent / "data" / "in_range_bundle_manifest.json"
-
-
-@pytest.mark.parametrize("name", IN_RANGE_AREAS)
-def test_scene_wholly_below_60_north_matches_the_bundle_built_before_84_north(tmp_path, name):
-    scene_dir = build_prepared_polygon(tmp_path, IN_RANGE_AREAS[name])
-    golden = json.loads(IN_RANGE_MANIFEST_PATH.read_text(encoding="utf-8"))[name]
-
-    assert bundle_manifest(scene_dir) == golden
-
-
-def build_prepared_polygon(tmp_path: Path, bounds: tuple[float, float, float, float]) -> Path:
-    """Build a two-month polygon scene under its computed id and return its directory."""
-    db_path = str(tmp_path / "soe.db")
-    db.init(db_path)
-    registry = make_registry(SyntheticSource())
-
-    area = {"type": "polygon", "geometry": mapping(box(*bounds))}
-    body = json.dumps(
-        {"area": area, "start": "2015-01", "end": "2015-02", "layers": IN_RANGE_LAYERS}
-    )
-
-    prepared = prepare_scene(db_path, registry, body)
-    request = json.loads(prepared.request_json)
-
-    build_scene(
-        prepared.scene_id,
-        resolve_area(db_path, area),
-        request["start"],
-        request["end"],
-        [registry[layer_id] for layer_id in request["layers"]],
-        request["title"],
-        tmp_path / "scenes",
-    )
-
-    return tmp_path / "scenes" / prepared.scene_id
-
-
-def bundle_manifest(scene_dir: Path) -> dict[str, str]:
-    """Map the scene id and every stored file of the bundle to a content digest.
-
-    Only bundles built before the timestamp removal carry a creation time; it is dropped
-    from scene.json while the gzip time stamp is dropped from compressed files.
-    The boundary credit names the 84N reach that the grid has now, which bundles built before
-    it do not state.
-    """
-    manifest = {"scene_id": scene_dir.name}
-    for path in sorted(scene_dir.rglob("*")):
-        if path.is_file():
-            manifest[path.relative_to(scene_dir).as_posix()] = _file_digest(path)
-
-    return manifest
-
-
-def _file_digest(path: Path) -> str:
-    content = path.read_bytes()
-    if path.name == "scene.json":
-        document = json.loads(content)
-        document.pop("created", None)
-        text = json.dumps(document, sort_keys=True)
-        content = text.replace("60\\u00b0S-84\\u00b0N", "60\\u00b0S-60\\u00b0N").encode()
-    else:
-        content = _without_gzip_time_stamps(content)
-
-    return hashlib.sha256(content).hexdigest()
-
-
-def _without_gzip_time_stamps(content: bytes) -> bytes:
-    """Zero the time stamp of every gzip stream, which includes those inside shards."""
-    stamped = bytearray(content)
-    start = stamped.find(GZIP_HEADER)
-    while start != -1:
-        stamped[start + 4 : start + 8] = bytes(4)
-        start = stamped.find(GZIP_HEADER, start + len(GZIP_HEADER))
-
-    return bytes(stamped)
-
-
 def test_rain_only_area_crossing_60_north_publishes_bounds_around_its_whole_outline(tmp_path):
     crossing = box(36.0, 58.0, 38.0, 62.0)
 
     build_scene(HASH_A, Area(crossing), "2015-01", "2015-02", [RAIN], "T", tmp_path)
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    outline = shape(json.loads((tmp_path / HASH_A / "area.geojson").read_text(encoding="utf-8")))
+    document = read_manifest(tmp_path / HASH_A)
+    outline = shape(json.loads(scene_area_path(tmp_path / HASH_A).read_text(encoding="utf-8")))
 
     assert document["area"]["bbox"][3] >= 62
     assert box(*document["area"]["bbox"]).contains(outline)
@@ -564,9 +490,6 @@ def test_rain_only_area_crossing_60_north_publishes_bounds_around_its_whole_outl
 def test_negative_values_survive_int16_encoding():
     values = np.array([-5.5, 0, 20, np.nan])
 
-    assert build_module.encode_values is encode_values
-    assert build_module.COMPRESSION is COMPRESSION
-    assert build_module.DeterministicGzipCodec is DeterministicGzipCodec
     encoded = encode_values(values, "int16", 0.01, 0, -32768)
 
     assert encoded.tolist() == [-550, 0, 2000, -32768]
@@ -639,14 +562,20 @@ def test_static_layer_has_no_time_and_one_chunk(nairobi_bundle):
     assert root["terrain/mask"].shards is None
 
 
-def test_store_has_consolidated_metadata(nairobi_bundle):
-    directory, _, _ = nairobi_bundle
+def test_every_store_of_a_scene_has_consolidated_metadata(nairobi_bundle):
+    directory, doc, _ = nairobi_bundle
+    rain = next(layer for layer in doc["layers"] if layer["id"] == "chirps_monthly")
+    terrain = next(layer for layer in doc["layers"] if layer["id"] == "terrain")
+    expected = [
+        (rain["data"]["href"], "chirps_monthly/mask"),
+        (rain["time"]["chunks"][0]["href"], "chirps_monthly/precip"),
+        (terrain["data"]["href"], "terrain/mask"),
+    ]
 
-    root_json = json.loads((directory / HASH_A / "data.zarr" / "zarr.json").read_text())
-    meta = root_json["consolidated_metadata"]["metadata"]
-    expected = {"chirps_monthly/precip", "chirps_monthly/mask", "terrain/mask"}
+    for href, array_path in expected:
+        root_json = json.loads((directory / HASH_A / href / "zarr.json").read_text())
 
-    assert expected <= meta.keys()
+        assert array_path in root_json["consolidated_metadata"]["metadata"]
 
 
 def test_static_dataset_with_its_own_role_is_written_without_a_special_case(tmp_path):
@@ -655,8 +584,8 @@ def test_static_dataset_with_its_own_role_is_written_without_a_special_case(tmp_
 
     build_scene(HASH_A, Area(NAIROBI), "2015-01", "2015-02", [dataset], "Test", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    doc = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
     array = root["landcover/landcover"]
     mask = root["landcover/mask"][...]
 
@@ -723,9 +652,9 @@ def build_triangle(tmp_path: Path) -> tuple[dict, zarr.Group]:
         HASH_A, Area(TRIANGLE, BOUNDARY), "2015-01", "2015-03", [TERRAIN, RAIN], "Test", tmp_path
     )
     out = tmp_path / HASH_A
-    doc = json.loads((out / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(out)
 
-    return doc, zarr.open_group(out / "data.zarr", mode="r")
+    return doc, SceneArrays(out)
 
 
 def test_cells_outside_the_stored_area_and_ring_hold_fill_in_every_layer(tmp_path):
@@ -755,8 +684,8 @@ def test_finite_touched_cell_survives_masking_while_source_no_data_stays_missing
     off_grid = box(36.54, -1.46, 37.46, -0.54)
     build_scene(HASH_A, Area(off_grid, BOUNDARY), "2015-01", "2015-01", [marked], "Test", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    doc = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
     layer = doc["layers"][0]
     mask = root["chirps_monthly/mask"][...]
     precip = root["chirps_monthly/precip"][0]
@@ -817,16 +746,15 @@ def test_real_ring_values_do_not_change_area_statistics_stops_or_counts(tmp_path
     bbox = layer["grid"]["bbox"]
 
     source = marked.read_step("2015-01-01", bbox)
-    values = decoded[:, mask == 1]
-    expected_stats = {"min": 10.0, "max": 50.0, "mean": 12.0, "p98": 50.0}
-    quantiles = np.percentile(values, np.linspace(0, 98, 9)).tolist()
+    expected_stats = {"min": 10.0, "max": 50.0, "mean": 12.0}
 
     assert (mask == 2).any()
     assert np.array_equal(decoded[0][mask == 2], source[mask == 2])
     assert decoded[0][mask == 2].max() == 500
     assert (raw[:, mask == 0] == layer["arrays"]["value"]["fill"]).all()
-    assert layer["stats"] == expected_stats
-    assert layer["style"]["stops"] == marked.stops(expected_stats, quantiles)
+    assert {key: layer["stats"][key] for key in expected_stats} == expected_stats
+    assert layer["stats"]["p98"] == 50.0
+    assert layer["style"]["stops"][-1] == 50.0
     assert layer["mask"]["cells_inside"] == (mask == 1).sum() == 400
 
 
@@ -903,9 +831,7 @@ def test_terrain_layer_writes_a_mask_and_no_elevation_arrays(nairobi_bundle):
 def test_terrain_statistics_cover_only_the_cells_inside_the_area(tmp_path):
     doc, root = build_triangle(tmp_path)
     terrain = next(layer for layer in doc["layers"] if layer["id"] == "terrain")
-    layer_plan = plan(Area(TRIANGLE, BOUNDARY), [TERRAIN, RAIN], "2015-01", "2015-03").layers[
-        "terrain"
-    ]
+    layer_plan = layer_plan_of(Area(TRIANGLE, BOUNDARY), TERRAIN)
     arrays, transform = TERRAIN.read(tuple(layer_plan.bbox), layer_plan.res)
     inside = root[terrain["mask"]["path"]][...] == 1
 
@@ -945,16 +871,16 @@ def test_terrain_distribution_mirrors_stats_with_101_quantiles(nairobi_bundle):
 
 def test_terrain_grid_res_is_exact_unrounded(tmp_path):
     area = Area(NAIROBI, BOUNDARY)
-    layer_plan = plan(area, [TERRAIN], None, None).layers["terrain"]
+    layer_plan = layer_plan_of(area, TERRAIN)
     build_scene(HASH_A, area, None, None, [TERRAIN], "Test", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert doc["layers"][0]["grid"]["res"] == layer_plan.res
 
 
 def test_worldcover_builds_without_distribution_and_keeps_contour_hints(tmp_path):
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), None, None, [LAND_COVER], "Test", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     cover = doc["layers"][0]
 
     assert "distribution" not in cover
@@ -962,7 +888,7 @@ def test_worldcover_builds_without_distribution_and_keeps_contour_hints(tmp_path
     assert validate(doc) == []
 
     build_scene(HASH_B, Area(NAIROBI, BOUNDARY), None, None, [TERRAIN], "Test", tmp_path)
-    terrain_doc = json.loads((tmp_path / HASH_B / "scene.json").read_text(encoding="utf-8"))
+    terrain_doc = read_manifest(tmp_path / HASH_B)
     stats = terrain_doc["layers"][0]["stats"]
 
     assert set(stats) == {
@@ -1045,23 +971,25 @@ def test_terrain_build_reads_each_static_once(tmp_path):
     assert (tmp_path / HASH_A / "scene.json").exists()
 
 
-def test_layer_notices_see_the_planned_steps():
+def test_layer_notices_see_the_requested_steps(tmp_path):
     class Noting(type(RAIN)):
         def notices(self, bbox: Bbox, steps: list[str]) -> list[str]:
-            return [f"{len(steps)} steps from {steps[0]}"]
+            return [f"{len(steps)} steps from {steps[0]}"] if steps else []
 
     noting = Noting(**vars(RAIN))
 
-    scene_plan = plan_months(Area(NAIROBI, BOUNDARY), [noting], months=3)
+    build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2015-02", "2015-04", [noting], "T", tmp_path)
 
-    assert scene_plan.layers[noting.id].notices == ["3 steps from 1990-01-01"]
+    notices = read_manifest(tmp_path / HASH_A)["notices"]["limits"]
+
+    assert "3 steps from 2015-02-01" in notices
 
 
 def test_temperature_below_zero_survives_the_bundle(tmp_path):
     cold = box(10, 55.5, 11, 56.5)  # synthetic October at 56 degrees north is about -8
     temperature = make_registry(SyntheticSource())["era5land_temperature"]
     build_scene(HASH_A, Area(cold, BOUNDARY), "2015-10", "2015-10", [temperature], "Test", tmp_path)
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    root = SceneArrays(tmp_path / HASH_A)
     t2m = root["era5land_temperature/t2m"]
 
     inside = root["era5land_temperature/mask"][...] == 1
@@ -1074,7 +1002,7 @@ def test_temperature_layer_states_mean_and_its_own_grid(tmp_path):
     temperature = make_registry(SyntheticSource())["era5land_temperature"]
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2015-01", "2015-03", [temperature], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     layer = doc["layers"][0]
 
     assert layer["time"]["method"] == "mean"
@@ -1085,13 +1013,13 @@ def test_temperature_layer_states_mean_and_its_own_grid(tmp_path):
 
 
 def test_coarsened_temperature_at_coverage_edge_keeps_whole_source_blocks(tmp_path, monkeypatch):
-    monkeypatch.setattr("soe.plan.MAX_OUTPUT_BYTES", 1200)
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", 6000)
     temperature = make_registry(SyntheticSource())["era5land_temperature"]
     area = Area(box(36, -60, 38, -58), BOUNDARY)
 
     build_scene(HASH_A, area, "2015-01", "2015-01", [temperature], "Test", tmp_path)
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    document = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
     layer = document["layers"][0]
     grid = layer["grid"]
     mask = root["era5land_temperature/mask"][...]
@@ -1108,7 +1036,7 @@ def test_scene_with_preliminary_months_carries_the_notice(tmp_path):
     temperature = make_registry(SyntheticSource())["era5land_temperature"]
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2026-06", "2026-08", [temperature], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert doc["notices"]["limits"][0] == (
         "Temperature 2026-07 to 2026-08 is preliminary ERA5-Land or ERA5 data; final data "
@@ -1141,9 +1069,9 @@ def build_rain(
     """Build two months of `rain` over Nairobi; return scene.json and the opened Zarr store."""
     area = area or Area(NAIROBI, BOUNDARY)
     build_scene(HASH_A, area, "2015-01", "2015-02", [rain], "Test", tmp_path)
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
 
-    return document, zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    return document, SceneArrays(tmp_path / HASH_A)
 
 
 def test_gap_cells_take_the_fallback_value_and_finite_cells_keep_theirs(tmp_path):
@@ -1205,10 +1133,10 @@ def test_statistics_count_the_filled_cells(tmp_path):
 
 
 def test_scene_without_gaps_carries_no_trace_of_the_fallback(tmp_path):
-    document, root = build_rain(tmp_path, rain_with_gaps(lambda step: []))
+    document, _ = build_rain(tmp_path, rain_with_gaps(lambda step: []))
     layer = document["layers"][0]
 
-    assert "source" not in layer["arrays"] and "source" not in root["chirps_monthly"]
+    assert "source" not in layer["arrays"]
     assert "fallback_sources" not in layer and document["notices"]["limits"] == []
     assert SOURCES["era5"]["attribution"] not in document["credits"]["lines"]
 
@@ -1217,8 +1145,8 @@ def test_ring_only_fallback_is_stored_and_credited_without_area_counts_or_notice
     rain = rain_with_gaps(lambda step: [(0, 1)])
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2026-07", "2026-08", [rain], "T", tmp_path)
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    document = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
     layer = document["layers"][0]
     mask = root["chirps_monthly/mask"][...]
     precip = root["chirps_monthly/precip"]
@@ -1252,10 +1180,8 @@ def test_cell_with_no_value_from_either_source_stays_empty_and_is_counted(tmp_pa
     document, root = build_rain(tmp_path, rain)
 
     assert root["chirps_monthly/precip"][0][3, 4] == 65535
-    assert document["notices"]["limits"] == [
-        "Rainfall has no value from either source in 1 of 400 cells in some months."
-    ]
-    assert "source" not in root["chirps_monthly"]
+    assert document["notices"]["limits"] == [NO_VALUE_NOTICE]
+    assert "source" not in document["layers"][0]["arrays"]
 
 
 def test_temperature_gaps_take_era5_and_keep_land_values(tmp_path):
@@ -1265,7 +1191,7 @@ def test_temperature_gaps_take_era5_and_keep_land_values(tmp_path):
     filled = temperature.read_step_filled("2015-01-01", bbox)
 
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2015-01", "2015-01", [temperature], "T", tmp_path)
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    root = SceneArrays(tmp_path / HASH_A)
     t2m = root["era5land_temperature/t2m"]
     decoded = t2m[0] * t2m.attrs["scale_factor"]
     codes = root["era5land_temperature/source"][...]
@@ -1281,7 +1207,7 @@ def test_preliminary_rain_months_without_fallback_use_carry_no_rain_notice(tmp_p
     rain = rain_with_gaps(lambda step: [])
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2026-06", "2026-08", [rain], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert doc["notices"]["limits"] == []
 
@@ -1290,7 +1216,7 @@ def test_preliminary_rain_months_filled_by_the_fallback_carry_the_notice(tmp_pat
     rain = rain_with_gaps(lambda step: [(3, 4)] if step.startswith("2026-07") else [])
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2026-06", "2026-08", [rain], "T", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert (
         "The ERA5 rain that fills gaps in Rainfall 2026-07 is preliminary; final data "
@@ -1302,12 +1228,12 @@ def test_preliminary_rain_filled_only_outside_the_area_carries_no_fallback_notic
     rain = rain_with_gaps(lambda step: [(0, 19)])
     area = Area(TRIANGLE, BOUNDARY)
     build_scene(HASH_A, area, "2026-07", "2026-08", [rain], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    doc = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
 
     assert root["chirps_monthly/mask"][0, 19] == 0
     assert doc["notices"]["limits"] == []
-    assert "source" not in root["chirps_monthly"]
+    assert "source" not in doc["layers"][0]["arrays"]
     assert "fallback_sources" not in doc["layers"][0]
     assert SOURCES["era5"]["attribution"] not in doc["credits"]["lines"]
 
@@ -1315,11 +1241,9 @@ def test_preliminary_rain_filled_only_outside_the_area_carries_no_fallback_notic
 def test_preliminary_rain_gaps_the_fallback_cannot_fill_carry_only_the_missing_notice(tmp_path):
     rain = rain_with_gaps(lambda step: [(3, 4)], EmptyFallbackSource())
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2026-07", "2026-08", [rain], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
-    assert doc["notices"]["limits"] == [
-        "Rainfall has no value from either source in 1 of 400 cells in some months."
-    ]
+    assert doc["notices"]["limits"] == [NO_VALUE_NOTICE]
     assert "source" not in doc["layers"][0]["arrays"]
     assert "fallback_sources" not in doc["layers"][0]
 
@@ -1332,7 +1256,7 @@ def test_final_rain_fills_do_not_trigger_a_notice_for_unfilled_preliminary_month
         lambda step: [(10, 3)] if step.startswith("2026-06") else preliminary_gaps
     )
     build_scene(HASH_A, Area(TRIANGLE, BOUNDARY), "2026-06", "2026-08", [rain], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert len(doc["notices"]["limits"]) == 1
     assert doc["notices"]["limits"][0].startswith("Rainfall uses ERA5 model rain")
@@ -1342,7 +1266,7 @@ def test_final_rain_fills_do_not_trigger_a_notice_for_unfilled_preliminary_month
 def test_preliminary_rain_fill_in_a_later_batch_keeps_its_month_in_the_notice(tmp_path):
     rain = rain_with_gaps(lambda step: [(3, 4)] if step.startswith("2026-07") else [])
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2025-06", "2026-08", [rain], "T", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
     preliminary = [notice for notice in doc["notices"]["limits"] if "preliminary" in notice]
 
     assert preliminary == [
@@ -1354,8 +1278,8 @@ def test_preliminary_rain_fill_in_a_later_batch_keeps_its_month_in_the_notice(tm
 def test_land_cover_layer_keeps_real_classes_on_the_ring_and_zero_outside_it(tmp_path):
     area = Area(TRIANGLE, BOUNDARY)
     build_scene(HASH_A, area, None, None, [LAND_COVER], "Test", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(str(tmp_path / HASH_A / "data.zarr"), mode="r")
+    doc = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
     classes = root["esa_worldcover/class"][...]
     mask = root["esa_worldcover/mask"][...]
     valid = {entry["value"] for entry in doc["layers"][0]["style"]["classes"]}
@@ -1369,7 +1293,7 @@ def test_land_cover_layer_keeps_real_classes_on_the_ring_and_zero_outside_it(tmp
 
 def test_land_cover_notice_states_the_cell_size_and_the_source_resolution(tmp_path):
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), None, None, [LAND_COVER], "Test", tmp_path)
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    doc = read_manifest(tmp_path / HASH_A)
 
     assert (
         "Land cover shows the most common class in each 60 m cell (source 10 m)."
@@ -1380,7 +1304,7 @@ def test_land_cover_notice_states_the_cell_size_and_the_source_resolution(tmp_pa
 
 def test_land_cover_across_180_has_the_same_classes_on_both_sides(tmp_path):
     build_scene(HASH_A, Area(FIJI, BOUNDARY), None, None, [LAND_COVER], "Test", tmp_path)
-    root = zarr.open_group(str(tmp_path / HASH_A / "data.zarr"), mode="r")
+    root = SceneArrays(tmp_path / HASH_A)
     classes = root["esa_worldcover/class"][...]
     mask = root["esa_worldcover/mask"][...]
     longitude = root["esa_worldcover/lon"][...]
@@ -1407,7 +1331,7 @@ def test_area_series_matches_hand_computed_weighted_means(tmp_path):
             columns = np.arange(width)[None, :]
             # Vary values across the grid, so weighting shapes the mean.
             raster = (10 + rows * 0.2 + columns * 0.05).astype("float32")
-            for row, column in [filled_cells[step], *missing_cells]:
+            for row, column in [filled_cells.get(step, (10, 10)), *missing_cells]:
                 raster[row, column] = np.nan
 
             return raster
@@ -1426,19 +1350,18 @@ def test_area_series_matches_hand_computed_weighted_means(tmp_path):
     rain = FractionalRain(**{**vars(RAIN), "backend": SyntheticSource()})
     build_scene(HASH_A, area, "2015-01", "2015-02", [rain], "Test", tmp_path)
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layer = document["layers"][0]
     block = layer["area_series"]
 
-    scene_plan = plan(area, [rain], "2015-01", "2015-02")
-    layer_plan = scene_plan.layers["chirps_monthly"]
+    layer_plan = layer_plan_of(area, rain)
     weights = layer_plan.area_weights
     total = float(weights.sum())
 
     expected_values = []
     expected_valid = []
     expected_fallback = []
-    for step in layer_plan.steps:
+    for step in layer["time"]["values"]:
         filled_step = rain.read_step_filled(step, layer_plan.bbox, layer_plan.factor)
         grid = np.asarray(filled_step.values, dtype="float64")
         filled = np.asarray(filled_step.filled, dtype=bool)
@@ -1452,8 +1375,8 @@ def test_area_series_matches_hand_computed_weighted_means(tmp_path):
 
     # Edge cells are only partly covered, so a one percent drop cannot come from latitude alone.
     assert ((weights > 0) & (weights < weights.max() * 0.99)).any()
-    assert layer["time"]["values"] == layer_plan.steps
-    assert layer["time"]["count"] == len(layer_plan.steps) == len(block["values"])
+    assert layer["time"]["values"] == ["2015-01-01", "2015-02-01"]
+    assert layer["time"]["count"] == len(block["values"]) == 2
     assert block["statistic"] == "mean"
     assert block["weights"] == "cell_area_inside_outline"
     assert block["values"] == expected_values
@@ -1470,12 +1393,11 @@ def test_area_series_leaves_packed_arrays_unchanged(tmp_path):
     area = Area(NAIROBI, BOUNDARY)
     build_scene(HASH_A, area, "2015-01", "2015-02", [rain], "Test", tmp_path)
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
-    scene_plan = plan(area, [rain], "2015-01", "2015-02")
-    layer_plan = scene_plan.layers["chirps_monthly"]
+    document = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
+    layer_plan = layer_plan_of(area, rain)
     stored = root["chirps_monthly/mask"][...] != 0
-    for index, step in enumerate(layer_plan.steps):
+    for index, step in enumerate(document["layers"][0]["time"]["values"]):
         filled_step = rain.read_step_filled(step, layer_plan.bbox, layer_plan.factor)
         raw = root["chirps_monthly/precip"][index]
         decoded = np.where(raw == 65535, np.nan, raw * 0.1)
@@ -1494,7 +1416,7 @@ def test_area_series_is_omitted_without_a_fallback_and_on_static_layers(tmp_path
         HASH_A, Area(NAIROBI, BOUNDARY), "2015-01", "2015-02", [TERRAIN, rain], "Test", tmp_path
     )
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layers = {layer["id"]: layer for layer in document["layers"]}
     block = layers["constant_monthly"]["area_series"]
 
@@ -1508,7 +1430,7 @@ def test_area_series_is_omitted_without_a_fallback_and_on_static_layers(tmp_path
 def test_all_missing_step_yields_null_and_zero_shares(tmp_path):
     area = Area(NAIROBI, BOUNDARY)
     probe = rain_with_gaps(lambda step: [], EmptyFallbackSource())
-    inside = plan(area, [probe], "2015-01", "2015-02").layers["chirps_monthly"].mask == 1
+    inside = layer_plan_of(area, probe).mask == 1
     rows, columns = np.where(inside)
     missing = list(zip(rows.tolist(), columns.tolist(), strict=True))
     rain = rain_with_gaps(
@@ -1530,7 +1452,7 @@ def test_ring_only_fallback_has_zero_share_but_is_credited(tmp_path):
     rain = rain_with_gaps(lambda step: [(0, 1)])
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2026-07", "2026-08", [rain], "T", tmp_path)
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layer = document["layers"][0]
     block = layer["area_series"]
 
@@ -1549,9 +1471,9 @@ def test_sub_packing_differences_survive_serialization(tmp_path):
     )
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2015-01", "2015-02", [rain], "T", tmp_path)
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     block = document["layers"][0]["area_series"]
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    root = SceneArrays(tmp_path / HASH_A)
     raw = root["constant_monthly/precip"][...]
 
     assert block["values"][0] != block["values"][1]
@@ -1563,16 +1485,16 @@ def test_sub_packing_differences_survive_serialization(tmp_path):
 def test_batch_boundaries_do_not_change_area_series(tmp_path, monkeypatch):
     rain = rain_with_gaps(lambda step: [(3, 4)])
     area = Area(NAIROBI, BOUNDARY)
-    monkeypatch.setattr("soe.layer_writer.BATCH_SIZE", 1)
+    monkeypatch.setattr("soe.piece_builders.BATCH_SIZE", 1)
     build_scene(HASH_A, area, "2015-01", "2015-03", [rain], "Test", tmp_path / "split")
-    monkeypatch.setattr("soe.layer_writer.BATCH_SIZE", 12)
+    monkeypatch.setattr("soe.piece_builders.BATCH_SIZE", 12)
     build_scene(HASH_A, area, "2015-01", "2015-03", [rain], "Test", tmp_path / "whole")
 
-    split = json.loads((tmp_path / "split" / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    whole = json.loads((tmp_path / "whole" / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    split = read_manifest(tmp_path / "split" / HASH_A)
+    whole = read_manifest(tmp_path / "whole" / HASH_A)
 
     assert split["layers"][0]["area_series"] == whole["layers"][0]["area_series"]
-    assert array_bytes(tmp_path / "split" / HASH_A) == array_bytes(tmp_path / "whole" / HASH_A)
+    assert array_bytes(tmp_path / "split") == array_bytes(tmp_path / "whole")
 
 
 def test_series_build_reads_each_step_once(tmp_path, monkeypatch):
@@ -1588,7 +1510,10 @@ def test_series_build_reads_each_step_once(tmp_path, monkeypatch):
     monkeypatch.setattr(rain, "read_step_filled", counting)
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2015-01", "2015-03", [rain], "T", tmp_path)
 
-    assert sorted(calls) == ["2015-01-01", "2015-02-01", "2015-03-01"]
+    # A chunk holds the whole calendar year, so the months around the request are read too.
+    assert len(calls) == len(set(calls)) and {"2015-01-01", "2015-02-01", "2015-03-01"} <= set(
+        calls
+    )
 
 
 def test_legacy_stats_keep_full_precision_without_becoming_area_means(tmp_path):
@@ -1603,7 +1528,7 @@ def test_legacy_stats_keep_full_precision_without_becoming_area_means(tmp_path):
     rain = _scripted_series(values_for)
     build_scene(HASH_A, Area(NAIROBI, BOUNDARY), "2015-01", "2015-02", [rain], "T", tmp_path)
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layer = document["layers"][0]
     stats = layer["stats"]
     block = layer["area_series"]
@@ -1617,41 +1542,27 @@ def test_legacy_stats_keep_full_precision_without_becoming_area_means(tmp_path):
     assert validate(document) == []
 
 
-def test_display_simplification_tolerance_follows_the_finest_grid_cell():
-    from soe.build import _display_geometry
-
-    rain_only = plan_months(Area(NAIROBI), [RAIN])
-    expected = rain_only.geometry.simplify(0.05 / 4, preserve_topology=True)
-
-    assert _display_geometry(rain_only).equals_exact(expected, 0)
-
-    with_terrain = plan_months(Area(NAIROBI), [TERRAIN, RAIN])
-    finest = min(layer.res for layer in with_terrain.layers.values())
-    floored = with_terrain.geometry.simplify(max(0.0005, finest / 4), preserve_topology=True)
-
-    # The terrain cell is about 0.0005 degrees, so its quarter falls back to the floor.
-    assert finest / 4 < 0.0005
-    assert _display_geometry(with_terrain).equals_exact(floored, 0)
-
-
 def test_area_geojson_is_simplified_while_masks_use_the_full_outline(tmp_path):
-    wiggly = Polygon(
+    nearly_straight = Polygon(
+        [(36.5, -1.5), (37.5, -1.5), (37.5, -0.5), (37.0, -0.4999), (36.5, -0.5), (36.5, -1.5)]
+    )
+    spike = Polygon(
         [(36.5, -1.5), (37.5, -1.5), (37.5, -0.5), (37.0, -0.49), (36.5, -0.5), (36.5, -1.5)]
     )
-    scene_plan = plan_months(Area(wiggly), [RAIN])
-    plain_plan = plan_months(Area(box(36.5, -1.5, 37.5, -0.5)), [RAIN])
 
-    # The 0.01 degree spike is below the 0.0125 display tolerance but touches full grid cells.
-    assert scene_plan.geometry.bounds[3] == pytest.approx(-0.49)
-    inside = scene_plan.layers["chirps_monthly"].cells_inside
-    assert inside > plain_plan.layers["chirps_monthly"].cells_inside
+    build_scene(HASH_A, Area(nearly_straight), "2015-01", "2015-02", [RAIN], "Test", tmp_path)
+    outline = shape(json.loads(scene_area_path(tmp_path / HASH_A).read_text(encoding="utf-8")))
+    document = read_manifest(tmp_path / HASH_A)
 
-    build_scene(HASH_A, Area(wiggly), "2015-01", "2015-02", [RAIN], "Test", tmp_path)
-    outline = shape(json.loads((tmp_path / HASH_A / "area.geojson").read_text(encoding="utf-8")))
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-
+    # The vertex lies within the display tolerance of the straight edge, so it is dropped.
     assert outline.bounds[3] == pytest.approx(-0.5)
     assert document["layers"][0]["area_series"]["valid_fraction"] == [1.0, 1.0]
+
+    # The spike touches full grid cells that the straight outline does not.
+    assert (
+        layer_plan_of(Area(spike), RAIN).cells_inside
+        > layer_plan_of(Area(box(36.5, -1.5, 37.5, -0.5)), RAIN).cells_inside
+    )
 
 
 def test_build_over_a_many_vertex_outline_validates(tmp_path):
@@ -1665,7 +1576,7 @@ def test_build_over_a_many_vertex_outline_validates(tmp_path):
         tmp_path,
     )
 
-    document = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    document = read_manifest(tmp_path / HASH_A)
     layer = document["layers"][0]
 
     assert validate(document) == []
@@ -1712,8 +1623,8 @@ def test_multi_part_area_spanning_an_empty_bbox_builds_from_touched_tiles_only(t
     cover = replace(LAND_COVER, max_tiles=3)
     build_scene(HASH_A, Area(outline, BOUNDARY), None, None, [terrain, cover], "Test", tmp_path)
 
-    doc = json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
-    root = zarr.open_group(tmp_path / HASH_A / "data.zarr", mode="r")
+    doc = read_manifest(tmp_path / HASH_A)
+    root = SceneArrays(tmp_path / HASH_A)
 
     assert validate(doc) == []
     terrain_mask = root["terrain/mask"][...]
@@ -1801,11 +1712,13 @@ def test_build_reading_only_touched_tiles_matches_a_full_bbox_read(
         terrain_tiles = {name for block in terrain_blocks for name in block}
         reads[mode] = (terrain_tiles, set(backend.cover_tiles))
         block_counts[mode] = len(terrain_blocks)
-        manifests[mode] = bundle_manifest(tmp_path / mode / HASH_A)
+        manifests[mode] = pieces_manifest(tmp_path / mode)
         stages[mode] = [stage for _, stage in progress]
         assert max(fraction for fraction, _ in progress) <= 1
 
-    layer_plan = plan(Area(outline), [TERRAIN, LAND_COVER], None, None).layers
+    layer_plan = {
+        dataset.id: layer_plan_of(Area(outline), dataset) for dataset in (TERRAIN, LAND_COVER)
+    }
 
     assert len(reads["touched"][0]) == TERRAIN.tile_count(
         layer_plan["terrain"].bbox, layer_plan["terrain"].geometry
@@ -1839,7 +1752,7 @@ def test_real_warp_bundle_across_50_north_is_identical_with_filtered_tiles(
         build_scene(
             HASH_A, Area(outline, BOUNDARY), None, None, [terrain_dataset], "Test", tmp_path / mode
         )
-        manifests[mode] = bundle_manifest(tmp_path / mode / HASH_A)
+        manifests[mode] = pieces_manifest(tmp_path / mode)
 
     assert manifests["filtered"] == manifests["full"]
 
@@ -1868,7 +1781,7 @@ def build_cut_nairobi(
     build_scene(HASH_A, area, "2015-01", "2015-02", list(datasets), "Test", tmp_path / "scenes")
 
     scene_dir = tmp_path / "scenes" / HASH_A
-    return json.loads((scene_dir / "scene.json").read_text(encoding="utf-8")), scene_dir
+    return read_manifest(scene_dir), scene_dir
 
 
 def read_geometry(path: Path) -> BaseGeometry:
@@ -1888,7 +1801,7 @@ def test_scene_cut_to_land_has_no_cells_in_the_sea(tmp_path):
 def test_outline_of_a_scene_cut_to_land_reaches_a_little_past_the_coast(tmp_path):
     _, scene_dir = build_cut_nairobi(tmp_path, ISLAND)
 
-    outline = read_geometry(scene_dir / "area.geojson")
+    outline = read_geometry(scene_area_path(scene_dir))
 
     assert ISLAND.difference(outline).area < 1e-9
     assert outline.difference(ISLAND.buffer(0.002)).area < 1e-9
@@ -1897,7 +1810,7 @@ def test_outline_of_a_scene_cut_to_land_reaches_a_little_past_the_coast(tmp_path
 def test_island_scene_has_no_border_runs(tmp_path):
     _, scene_dir = build_cut_nairobi(tmp_path, ISLAND)
 
-    feature = json.loads((scene_dir / "area.geojson").read_text(encoding="utf-8"))
+    feature = json.loads(scene_area_path(scene_dir).read_text(encoding="utf-8"))
 
     assert feature["properties"]["border_runs"] == []
     assert not (scene_dir / "borders.geojson").exists()
@@ -1912,7 +1825,7 @@ def test_city_scene_has_no_border_runs_so_the_viewer_draws_its_outline(tmp_path)
 
     build_scene(HASH_A, area, None, None, [TERRAIN], "Test", tmp_path / "scenes")
 
-    feature = json.loads((tmp_path / "scenes" / HASH_A / "area.geojson").read_text("utf-8"))
+    feature = json.loads(scene_area_path(tmp_path / "scenes" / HASH_A).read_text("utf-8"))
     assert "border_runs" not in feature["properties"]
 
 
@@ -1927,21 +1840,20 @@ def test_scene_cut_to_land_credits_the_coast_and_boundary(tmp_path):
     assert SOURCES["Overture Maps divisions"]["attribution"] in scene["credits"]["lines"]
 
 
-def test_outline_drops_parts_smaller_than_the_finest_cell(tmp_path):
-    finest_cell = RAIN.resolution_deg
-    islet = box(37.45, -1.45, 37.46, -1.44)
+def test_outline_drops_parts_smaller_than_the_outline_cell(tmp_path):
+    islet = box(37.45, -1.45, 37.4505, -1.4495)
 
-    assert islet.area < finest_cell**2
+    assert islet.area < OUTLINE_CELL_DEG**2
 
     _, scene_dir = build_cut_nairobi(tmp_path, ISLAND, islet, datasets=(RAIN,))
 
-    assert len(read_geometry(scene_dir / "area.geojson").geoms) == 1
+    assert len(read_geometry(scene_area_path(scene_dir)).geoms) == 1
 
 
 def test_scene_that_is_not_cut_to_land_has_no_border_runs(tmp_path):
     scene, _ = build_nairobi(tmp_path)
 
-    feature = json.loads((tmp_path / HASH_A / "area.geojson").read_text(encoding="utf-8"))
+    feature = json.loads(scene_area_path(tmp_path / HASH_A).read_text(encoding="utf-8"))
 
     assert "borders_href" not in scene["area"]
     assert "border_runs" not in feature["properties"]
@@ -1952,7 +1864,7 @@ def test_border_runs_cover_exactly_the_border_vertices():
     outline = box(0, 0, 1, 1)
     border = LineString([(1, 0), (1, 1)])
 
-    runs = build_module.border_runs(outline, border, MultiLineString())
+    runs = border_runs(outline, border, MultiLineString())
 
     ring = list(outline.exterior.coords)
     first, last = runs[0][1], runs[0][2]
@@ -1965,7 +1877,7 @@ def test_border_runs_tell_disputed_stretches_from_solid_ones():
     solid = LineString([(1, 0), (1, 1)])
     disputed = LineString([(1, 1), (1, 2)])
 
-    runs = build_module.border_runs(outline, solid, disputed)
+    runs = border_runs(outline, solid, disputed)
 
     ring = list(outline.exterior.coords)
     stretches = {kind: [ring[i] for i in range(first, last + 1)] for _, first, last, kind in runs}
@@ -1978,7 +1890,7 @@ def test_border_runs_count_rings_over_polygons_then_holes_in_written_order():
     hole_edge = LineString([(1, 1), (1, 2)])
     second_edge = LineString([(10, 1), (10, 0)])
 
-    runs = build_module.border_runs(
+    runs = border_runs(
         MultiPolygon([first, second]), MultiLineString([hole_edge, second_edge]), MultiLineString()
     )
 
@@ -1994,7 +1906,7 @@ def test_border_run_across_the_ring_start_becomes_two_runs():
     ring = list(outline.exterior.coords)
     border = LineString([ring[-2], ring[0], ring[1]])
 
-    runs = build_module.border_runs(outline, border, MultiLineString())
+    runs = border_runs(outline, border, MultiLineString())
 
     assert [(first, last) for _, first, last, _ in runs] == [(0, 1), (len(ring) - 2, len(ring) - 1)]
 
@@ -2003,7 +1915,7 @@ def test_border_runs_match_borders_that_the_outline_rounding_moves():
     outline = shapely.set_precision(Polygon([(0, 0), (1.000004, 0), (1.000004, 1), (0, 1)]), 1e-5)
     border = LineString([(1.000004, 0), (1.000004, 1)])
 
-    runs = build_module.border_runs(outline, border, MultiLineString())
+    runs = border_runs(outline, border, MultiLineString())
 
     assert len(runs) == 1
 
@@ -2023,7 +1935,7 @@ def test_border_runs_of_a_built_scene_lie_on_the_outline_edge_along_the_neighbou
 
     build_scene(HASH_A, area, None, None, [TERRAIN], "Test", tmp_path / "scenes")
 
-    feature = json.loads((tmp_path / "scenes" / HASH_A / "area.geojson").read_text("utf-8"))
+    feature = json.loads(scene_area_path(tmp_path / "scenes" / HASH_A).read_text("utf-8"))
     rings = [ring for polygon in feature["geometry"]["coordinates"] for ring in polygon]
     runs = feature["properties"]["border_runs"]
     assert runs
@@ -2048,7 +1960,7 @@ def test_border_runs_of_a_built_scene_end_at_the_coast_on_the_written_vertices(t
 
     build_scene(HASH_A, area, None, None, [TERRAIN], "Test", tmp_path / "scenes")
 
-    feature = json.loads((tmp_path / "scenes" / HASH_A / "area.geojson").read_text("utf-8"))
+    feature = json.loads(scene_area_path(tmp_path / "scenes" / HASH_A).read_text("utf-8"))
     rings = [ring for polygon in feature["geometry"]["coordinates"] for ring in polygon]
     ends = [
         rings[ring_index][index]

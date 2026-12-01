@@ -1,7 +1,6 @@
 """Test lithology COG preparation and reads, registry behaviour and Geology bundles offline."""
 
 import io
-import json
 import time
 import urllib.request
 from pathlib import Path
@@ -10,7 +9,6 @@ import geopandas as gpd
 import numpy as np
 import pytest
 import rasterio
-import zarr
 from fastapi.testclient import TestClient
 from pyogrio.errors import DataSourceError
 from rasterio.transform import from_origin
@@ -18,7 +16,6 @@ from shapely.geometry import box, mapping
 
 from soe.api import create_app
 from soe.areas import Area
-from soe.build import build_scene
 from soe.bundle import JsonObject, validate
 from soe.geology_type import (
     GEOLOGY_CLASSES,
@@ -51,7 +48,17 @@ from soe.sources import (
 )
 from soe.sources.geology import GeologyDataset
 from soe.sources.licences import SOURCES
-from tests.helpers import BOUNDARY, FIJI, HASH_A, NAIROBI, scene_id_of, write_cube
+from tests.helpers import (
+    BOUNDARY,
+    FIJI,
+    HASH_A,
+    NAIROBI,
+    SceneArrays,
+    build_scene,
+    read_manifest,
+    scene_id_of,
+    write_cube,
+)
 
 SOURCE_RES_DEG = 0.5
 WEST_CLASS, EAST_CLASS = 14, 5
@@ -569,7 +576,7 @@ def test_geology_res_for_never_finer_than_the_native_cog(cubes_dir):
 def build_geology(tmp_path: Path, area: Area) -> JsonObject:
     registry = make_registry(SyntheticSource(lithology=True))
     build_scene(HASH_A, area, None, None, [registry["geology"]], "Test", tmp_path)
-    return json.loads((tmp_path / HASH_A / "scene.json").read_text(encoding="utf-8"))
+    return read_manifest(tmp_path / HASH_A)
 
 
 def test_geology_layer_is_valid_and_credits_glim_as_unpublishable(tmp_path):
@@ -604,7 +611,7 @@ def test_openlandmap_notice_keeps_the_antimeridian_and_island_sentences(cubes_di
 
 def test_geology_keeps_only_known_classes_and_zero_outside_the_area(tmp_path):
     doc = build_geology(tmp_path, Area(FIJI, BOUNDARY))
-    root = zarr.open_group(str(tmp_path / HASH_A / "data.zarr"), mode="r")
+    root = SceneArrays(tmp_path / HASH_A)
     classes = root["geology/class"][...]
     mask = root["geology/mask"][...]
     valid = {0, *(entry["value"] for entry in doc["layers"][0]["style"]["classes"])}

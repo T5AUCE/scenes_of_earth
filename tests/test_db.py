@@ -60,10 +60,10 @@ def test_init_twice_keeps_one_stage_column(tmp_path):
 def test_resubmitting_a_failed_scene_clears_its_stage(tmp_path):
     path = tmp_path / "soe.db"
     db.init(path)
-    db.submit(path, "a", "{}", bundle_exists=False)
+    db.submit(path, "a", "{}", manifest_exists=False)
     db.update_scene(path, "a", status="failed", stage="Terrain 3/40")
 
-    row, _ = db.submit(path, "a", "{}", bundle_exists=False)
+    row, _ = db.submit(path, "a", "{}", manifest_exists=False)
 
     assert row["status"] == "queued" and row["stage"] is None
 
@@ -401,8 +401,8 @@ def test_backfill_leaves_queued_and_running_scenes_alone(tmp_path):
     path = str(tmp_path / "soe.db")
     db.init(path)
     db.add_boundaries(path, "Overture Maps divisions", [boundary_row("x:1", "state", "One")])
-    db.submit(path, "a" * ID_CHARS, "{}", bundle_exists=False)
-    db.submit(path, "b" * ID_CHARS, "{}", bundle_exists=False)
+    db.submit(path, "a" * ID_CHARS, "{}", manifest_exists=False)
+    db.submit(path, "b" * ID_CHARS, "{}", manifest_exists=False)
     db.update_scene(path, "b" * ID_CHARS, status="running")
 
     assert backfill_area_previews(path) == 1
@@ -415,7 +415,7 @@ def test_backfill_leaves_queued_and_running_scenes_alone(tmp_path):
 def test_ensure_schema_leaves_queued_and_running_scenes_alone(tmp_path):
     path = str(tmp_path / "soe.db")
     db.init(path)
-    db.submit(path, "a" * ID_CHARS, "{}", bundle_exists=False)
+    db.submit(path, "a" * ID_CHARS, "{}", manifest_exists=False)
     db.update_scene(path, "a" * ID_CHARS, status="running")
 
     db.ensure_schema(path)

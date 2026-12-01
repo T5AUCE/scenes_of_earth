@@ -12,6 +12,7 @@ from .bundle import JsonObject
 
 PIECES_DIR_NAME = "pieces"  # in the scenes directory, next to the scenes that list the pieces
 TEMP_DIR_NAME = ".tmp"  # the leading dot keeps in-progress builds unserved
+CACHE_DIR_NAME = ".cache"  # source reads that later builds reuse; the leading dot keeps it unserved
 STORE_NAME = "data.zarr"  # the Zarr store of a piece that holds arrays
 DOCUMENT_NAME = "piece.json"  # the facts of a piece that a scene merges without reading arrays
 
