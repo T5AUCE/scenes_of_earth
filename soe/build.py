@@ -17,9 +17,9 @@ from shapely.geometry.base import BaseGeometry
 
 from . import __version__
 from .areas import Area, simplify_for_display
-from .bundle import VERSION, JsonObject, make, validate
+from .bundle import MANIFEST_FILE, VERSION, JsonObject, make, validate
 from .land import OUTLINE_PRECISION_DEG
-from .layer_writer import ProgressCallback, _write_layers
+from .layer_writer import ProgressCallback, write_layers
 from .plan import Plan, scene_datasets
 from .plan import plan as make_plan
 from .sources import Dataset
@@ -48,14 +48,15 @@ def build_scene(
     title: str,
     scenes_dir: Path | str,
     progress: ProgressCallback = lambda fraction, stage: None,
-    local_revisions: dict[str, str | None] | None = None,
+    manifest: JsonObject | None = None,
+    scene_plan: Plan | None = None,
 ) -> int:
     """Build or reuse the scene's bundle and return its size in bytes.
 
     `start` and `end` are request periods ('YYYY-MM'), or None for scenes without series.
-    `local_revisions` are the local revisions that the scene id was made from. The build checks
-    them before reading and again before publishing, and raises SourceChanged without publishing
-    if any differs. Without them nothing is checked.
+    A `manifest` (scene.json 2.0 of the same scene, made from pieces) is published beside
+    scene.json. A `scene_plan` made by plan() for the same area, datasets and period saves
+    planning again.
     """
     scenes_dir = Path(scenes_dir)
     final_dir = scenes_dir / scene_id
@@ -67,38 +68,26 @@ def build_scene(
         return size
 
     datasets = scene_datasets(area, datasets)
-    scene_plan = make_plan(area, datasets, start, end)
-    _check_local_revisions(datasets, scene_plan, local_revisions)
+    if scene_plan is None:
+        scene_plan = make_plan(area, datasets, start, end)
 
     with _temporary_scene_directory(scenes_dir, scene_id) as temp_dir:
-        layer_metadata, root = _write_layers(
+        layer_metadata, root = write_layers(
             temp_dir, scene_plan, datasets, scenes_dir / CACHE_DIR_NAME, progress
         )
 
         scene_document = make(scene_id, title, area, scene_plan, datasets, layer_metadata)
 
         _finalize_scene(root, temp_dir, scene_document, title, area, scene_plan)
+        if manifest is not None:
+            (temp_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
 
-        _check_local_revisions(datasets, scene_plan, local_revisions)
         built_size = _directory_size(temp_dir)
         # If another build published this scene first, keep the existing bundle.
         bundle_size = _publish_scene(temp_dir, final_dir, built_size)
 
     progress(1.0, None)
     return bundle_size
-
-
-def _check_local_revisions(
-    datasets: list[Dataset], scene_plan: Plan, expected: dict[str, str | None] | None
-) -> None:
-    if expected is None:
-        return
-
-    for dataset in datasets:
-        if dataset.time_varying:
-            current = dataset.local_revision(scene_plan.layers[dataset.id].steps)
-            if current != expected.get(dataset.id):
-                raise SourceChanged(f"{dataset.title} data changed after the scene was prepared")
 
 
 @contextmanager
@@ -155,7 +144,7 @@ def _write_scene_documents(
     properties: JsonObject = {"name": area_name}
     if area.borders is not None:
         disputed = area.disputed if area.disputed is not None else MultiLineString()
-        properties["border_runs"] = _border_runs(outline, area.borders, disputed)
+        properties["border_runs"] = border_runs(outline, area.borders, disputed)
 
     _write_feature(temp_dir / "area.geojson", properties, outline)
 
@@ -167,7 +156,7 @@ def _write_feature(path: Path, properties: JsonObject, geometry: BaseGeometry) -
     path.write_text(json.dumps(feature), encoding="utf-8")
 
 
-def _border_runs(
+def border_runs(
     outline: BaseGeometry, solid: BaseGeometry, disputed: BaseGeometry
 ) -> list[list[int]]:
     """The stretches of the written outline on land borders, as `[ring, first, last, disputed]`.

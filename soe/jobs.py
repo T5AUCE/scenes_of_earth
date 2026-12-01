@@ -6,12 +6,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import db
-from .areas import AreaError
+from .areas import Area, AreaError
 from .build import SourceChanged, build_scene
-from .scene_request import prepare_scene, resolve_area
-from .sources import Registry
+from .layer_writer import ProgressCallback
+from .manifest import make_manifest
+from .piece_store import PieceStore
+from .plan import plan, scene_datasets
+from .recipe import SceneRecipe
+from .scene_pieces import build_pieces, record_pieces
+from .scene_request import current_recipe, prepare_scene, resolve_area
+from .sources import Dataset, Registry
 
 PROGRESS_STEP = 0.02  # fraction of the build; smaller moves are not written to the database
+PIECES_PROGRESS_SHARE = 0.7  # the rest goes to the v1 bundle that the viewer still reads
 
 log = logging.getLogger("soe")
 
@@ -30,6 +37,7 @@ class SceneJobs:
         self._db_path = db_path
         self._scenes_dir = scenes_dir
         self._registry = registry
+        self._store = PieceStore(scenes_dir)
         self._max_queue = max_queue
         # Builds get their own small pool, so waiting jobs never hold Starlette's request threads.
         self._executor = ThreadPoolExecutor(max_builds, "soe-build")
@@ -47,6 +55,8 @@ class SceneJobs:
         )
         if start_build:
             self._executor.submit(self._run, prepared.scene_id)
+        elif row["status"] == "done":
+            db.touch_scene_pieces(self._db_path, prepared.scene_id)
 
         return row
 
@@ -66,16 +76,32 @@ class SceneJobs:
         db.update_scene(self._db_path, scene_id, status="running")
 
         area = resolve_area(self._db_path, request["area"])
+        layers = [self._registry[layer_id] for layer_id in request["layers"]]
+        recipe = _unchanged_recipe(scene_id, request, area, layers)
+        recorder = _ProgressRecorder(self._db_path, scene_id)
+
+        # The v1 bundle keeps its scene-wide size limits, so a refused request fails before reads.
+        scene_plan = plan(area, scene_datasets(area, layers), request["start"], request["end"])
+
+        # Existing pieces are recorded first, so a sweep cannot delete them during the build.
+        record_pieces(self._db_path, scene_id, recipe, self._store)
+        build_pieces(recipe, area, self._store, _share_of(recorder, 0, PIECES_PROGRESS_SHARE))
+        record_pieces(self._db_path, scene_id, recipe, self._store)
+        _unchanged_recipe(scene_id, request, area, layers)
+        manifest = make_manifest(recipe, request["title"], area, self._store)
+
+        # The viewer still opens one store per scene, so the v1 bundle is built beside the manifest.
         size = build_scene(
             scene_id,
             area,
             request["start"],
             request["end"],
-            [self._registry[layer_id] for layer_id in request["layers"]],
+            layers,
             request["title"],
             self._scenes_dir,
-            _ProgressRecorder(self._db_path, scene_id),
-            request.get("local_revisions"),
+            _share_of(recorder, PIECES_PROGRESS_SHARE, 1 - PIECES_PROGRESS_SHARE),
+            manifest=manifest,
+            scene_plan=scene_plan,
         )
         db.update_scene(
             self._db_path,
@@ -86,6 +112,25 @@ class SceneJobs:
             bytes=size,
             finished=db.now(),
         )
+
+
+def _unchanged_recipe(
+    scene_id: str, request: dict, area: Area, layers: list[Dataset]
+) -> SceneRecipe:
+    """The scene's pieces as the sources hold them now; raises SourceChanged if its id differs."""
+    if "geometry_id" not in request or "revisions" not in request:
+        raise SourceChanged("The request was made before scenes were built from pieces")
+
+    recipe = current_recipe(request, area, scene_datasets(area, layers))
+    if recipe.scene_id != scene_id:
+        raise SourceChanged("The data changed after the scene was prepared")
+
+    return recipe
+
+
+def _share_of(progress: ProgressCallback, start: float, share: float) -> ProgressCallback:
+    """A progress callback that reports its 0-1 fractions as `share` of the whole, from `start`."""
+    return lambda fraction, stage: progress(start + share * fraction, stage)
 
 
 class _ProgressRecorder:

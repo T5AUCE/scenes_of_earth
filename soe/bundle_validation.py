@@ -12,6 +12,8 @@ from .sources import SOURCE_ROLE, STOP_COUNT
 
 JsonObject = dict[str, Any]  # a decoded JSON object, such as scene.json or one of its blocks
 
+MANIFEST_VERSION = "2.0"  # the manifest of a scene made of pieces
+
 MIN_STOPS = 2
 STYLE_KINDS = ("field", "categorical", "terrain")
 COLOUR_PATTERN = re.compile(r"#[0-9a-fA-F]{6}")
@@ -67,6 +69,57 @@ def validate(doc: JsonObject, expected_version: str = "1.0") -> list[str]:
     problems += _attribution_problems(doc)
     for layer in layers:
         problems += _layer_problems(layer)
+        if expected_version == MANIFEST_VERSION:
+            problems += _piece_data_problems(layer)
+
+    return problems
+
+
+def _piece_data_problems(layer: object) -> list[str]:
+    """Return problems with where a manifest layer's arrays are stored, in pieces."""
+    if not isinstance(layer, dict):
+        return []
+
+    layer_id = layer.get("id") if isinstance(layer.get("id"), str) else "?"
+    problems = []
+    data = layer.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("href"), str) or not data["href"]:
+        problems.append(f"{layer_id}: data.href must name the layer's piece")
+
+    time_axis = layer.get("time")
+    if layer.get("time_varying") is True and isinstance(time_axis, dict):
+        problems += _chunk_problems(layer_id, time_axis)
+
+    return problems
+
+
+def _chunk_problems(layer_id: str, time_axis: JsonObject) -> list[str]:
+    """Return problems with the chunks that hold the time steps, which must follow each other."""
+    chunks = time_axis.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        return [f"{layer_id}: time.chunks must be a non-empty list"]
+
+    problems = []
+    steps_before = 0
+    for chunk in chunks:
+        valid = (
+            isinstance(chunk, dict)
+            and isinstance(chunk.get("href"), str)
+            and chunk["href"]
+            and all(
+                _is_int(chunk.get(key)) and chunk[key] >= 0 for key in ("first", "count", "offset")
+            )
+        )
+        if not valid:
+            return [*problems, f"{layer_id}: time.chunks need an href, first, count and offset"]
+
+        if chunk["first"] != steps_before:
+            problems.append(f"{layer_id}: time.chunks must follow each other without gaps")
+
+        steps_before += chunk["count"]
+
+    if steps_before != time_axis.get("count"):
+        problems.append(f"{layer_id}: time.chunks must hold time.count steps")
 
     return problems
 

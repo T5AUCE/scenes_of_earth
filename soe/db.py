@@ -120,6 +120,23 @@ CREATE TABLE IF NOT EXISTS scenes (
     finished TEXT
 );
 
+CREATE TABLE IF NOT EXISTS pieces (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    created TEXT NOT NULL,
+    last_used TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS scene_pieces (
+    scene_id TEXT NOT NULL,
+    piece_id TEXT NOT NULL,
+    PRIMARY KEY (scene_id, piece_id)
+);
+
+CREATE INDEX IF NOT EXISTS scene_pieces_by_piece ON scene_pieces (piece_id);
+
 CREATE TABLE IF NOT EXISTS period_revisions (
     dataset_id TEXT NOT NULL,
     period TEXT NOT NULL,
@@ -1202,6 +1219,86 @@ def _queue_scene(
         "error_class=NULL, finished=NULL WHERE id = ?",
         (scene_id,),
     )
+
+
+def record_scene_pieces(
+    path: Path | str, scene_id: str, pieces: list[tuple[str, str, int]]
+) -> None:
+    """Note that the scene is made of these (id, kind, bytes) pieces, and that they were just used.
+
+    A piece already known keeps its creation time and its pin.
+    """
+    used = now()
+    with connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.executemany(
+            "INSERT OR IGNORE INTO pieces (id, kind, bytes, created, last_used) VALUES (?,?,?,?,?)",
+            [(piece_id, kind, size, used, used) for piece_id, kind, size in pieces],
+        )
+        connection.executemany(
+            "INSERT OR IGNORE INTO scene_pieces (scene_id, piece_id) VALUES (?,?)",
+            [(scene_id, piece_id) for piece_id, _, _ in pieces],
+        )
+        connection.execute("COMMIT")
+    touch_scene_pieces(path, scene_id)
+
+
+def touch_scene_pieces(path: Path | str, scene_id: str) -> None:
+    """Mark the pieces of the scene as used now, so that they stay out of the unused sweep."""
+    with connect(path) as connection:
+        connection.execute(
+            "UPDATE pieces SET last_used = ? "
+            "WHERE id IN (SELECT piece_id FROM scene_pieces WHERE scene_id = ?)",
+            (now(), scene_id),
+        )
+
+
+def set_scene_pieces_pinned(path: Path | str, scene_id: str, pinned: bool) -> None:
+    """Pin or unpin the pieces of the scene; a pinned piece is never swept as unused."""
+    with connect(path) as connection:
+        connection.execute(
+            "UPDATE pieces SET pinned = ? "
+            "WHERE id IN (SELECT piece_id FROM scene_pieces WHERE scene_id = ?)",
+            (int(pinned), scene_id),
+        )
+
+
+def unused_piece_ids(path: Path | str, last_used_before: str) -> list[str]:
+    """The ids of the unpinned pieces whose last use is before the ISO time.
+
+    Pieces of a scene that is still queued or running stay out, because its build needs them.
+    """
+    with connect(path) as connection:
+        rows = connection.execute(
+            "SELECT id FROM pieces WHERE pinned = 0 AND last_used < ? "
+            "AND id NOT IN (SELECT scene_pieces.piece_id FROM scene_pieces "
+            "JOIN scenes ON scenes.id = scene_pieces.scene_id "
+            "WHERE scenes.status IN ('queued', 'running')) ORDER BY id",
+            (last_used_before,),
+        ).fetchall()
+
+    return [row["id"] for row in rows]
+
+
+def forget_pieces(path: Path | str, piece_ids: list[str]) -> list[str]:
+    """Drop the pieces from the records and return the ids of the scenes that were made of them."""
+    scene_ids: set[str] = set()
+    with connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for piece_id in piece_ids:
+            rows = connection.execute(
+                "SELECT scene_id FROM scene_pieces WHERE piece_id = ?", (piece_id,)
+            ).fetchall()
+            scene_ids.update(row["scene_id"] for row in rows)
+            connection.execute("DELETE FROM pieces WHERE id = ?", (piece_id,))
+
+        # The scenes go with their pieces, so none of their links should outlive them.
+        connection.executemany(
+            "DELETE FROM scene_pieces WHERE scene_id = ?", [(scene_id,) for scene_id in scene_ids]
+        )
+        connection.execute("COMMIT")
+
+    return sorted(scene_ids)
 
 
 def get_revision(path: Path | str, dataset_id: str, period: str) -> tuple[str, float] | None:

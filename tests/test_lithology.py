@@ -41,7 +41,6 @@ from soe.ingest.lithology import (
     build_lithology_cog,
     ingest_lithology,
 )
-from soe.scene_request import compute_scene_id
 from soe.sources import (
     RealSource,
     Registry,
@@ -52,7 +51,7 @@ from soe.sources import (
 )
 from soe.sources.geology import GeologyDataset
 from soe.sources.licences import SOURCES
-from tests.helpers import BOUNDARY, FIJI, HASH_A, NAIROBI, write_cube
+from tests.helpers import BOUNDARY, FIJI, HASH_A, NAIROBI, scene_id_of, write_cube
 
 SOURCE_RES_DEG = 0.5
 WEST_CLASS, EAST_CLASS = 14, 5
@@ -357,7 +356,7 @@ def test_scene_ids_do_not_change_when_the_map_is_added(tmp_path, cubes_dir):
     def scene_id(folder: Path) -> str:
         registry = make_registry(RealSource(cubes_dir=folder))
         datasets = [registry["terrain"], registry["esa_worldcover"]]
-        return compute_scene_id("poly:abc", ["terrain", "esa_worldcover"], None, datasets, {})
+        return scene_id_of(datasets)
 
     assert scene_id(cubes_dir) == scene_id(tmp_path)
 
@@ -417,7 +416,7 @@ def test_geology_source_and_classes_follow_the_cog(cubes_dir, glim_cubes_dir):
 def _layered_scene_id(registry: Registry, layers: list[str]) -> str:
     """Return the scene id of the registry's datasets named by `layers`."""
     datasets = [registry[layer_id] for layer_id in layers]
-    return compute_scene_id("poly:abc", layers, None, datasets, {})
+    return scene_id_of(datasets)
 
 
 def test_openlandmap_class_values_are_unique_and_every_class_names_a_group():

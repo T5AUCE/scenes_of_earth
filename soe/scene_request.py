@@ -10,32 +10,33 @@ components contribute to scene identity so revised data gets a new scene.
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from shapely.geometry import mapping, shape
 
-from . import __version__, db, land
-from .areas import WORLD_WIDTH_DEG, Area, AreaError, clean_polygon
-from .bundle import VERSION, JsonObject
-from .plan import Plan, beyond_legacy_extent, plan, scene_datasets
+from . import db, land
+from .areas import Area, AreaError, clean_polygon, unwrap
+from .bundle import JsonObject
+from .piece_ids import Revision
+from .plan import PAD_DEG, beyond_legacy_extent, check_coverage, check_request_size, scene_datasets
+from .recipe import SceneRecipe, chunk_steps, make_recipe, revision_key
 from .sources import (
     REQUEST_FORMATS,
     REQUEST_STEP,
     Bbox,
     Dataset,
-    GeologyDataset,
     Registry,
     SeriesDataset,
     SourceUnavailable,
     add_duration,
     is_request_label,
     request_label,
+    request_range,
 )
 
 DEFAULT_LAYERS = ["chirps_monthly", "terrain"]  # what a request without layers builds
-ID_CHARS = 20  # hex characters of the sha256 kept as the id (80 bits; short Windows paths)
-
 DRAWN_AREA_TITLE = "Drawn area"
 MAX_TITLE_CHARS = 120
 
@@ -47,8 +48,6 @@ LAND_CHANGED_MESSAGE = (
     "The land polygons or neighbouring boundaries changed while the scene was waiting; "
     "request the scene again."
 )
-
-WORLD_BBOX_DEG = (-WORLD_WIDTH_DEG / 2, -90.0, WORLD_WIDTH_DEG / 2, 90.0)
 
 REVISION_FRESH_SECS = 6 * 60 * 60  # reuse a revision without another source probe
 
@@ -64,7 +63,12 @@ class PreparedScene:
 
 
 def prepare_scene(db_path: Path | str, registry: Registry, body: bytes | str) -> PreparedScene:
-    """Validate a request body and name its scene. Raises AreaError or SourceUnavailable."""
+    """Validate a request body and name its scene. Raises AreaError or SourceUnavailable.
+
+    Only checks that need no grids are made here, so a large area is named at once. Size limits
+    are estimated from the area's bounds, and the ring around the outline can still refuse a
+    request when the pieces are planned, which then fails the build.
+    """
     data = _parse_body(body)
     layers = _requested_layers(data, registry)
     title = _requested_title(data)
@@ -73,30 +77,26 @@ def prepare_scene(db_path: Path | str, registry: Registry, body: bytes | str) ->
 
     datasets = scene_datasets(area, [registry[layer_id] for layer_id in layers])
     start, end = _requested_period(data, datasets)
-
-    # Planning refuses a bad request before any data is read.
-    scene_plan = plan(area, datasets, start, end)
+    period = request_range(start, end, REQUEST_STEP) if start is not None else None
+    check_coverage(area, datasets)
+    check_request_size(area, datasets)
 
     geometry_id, area_spec = _area_identity(requested, area)
-    revisions = _current_revisions(db_path, datasets, scene_plan)
-    scene_id = compute_scene_id(
-        geometry_id,
-        layers,
-        scene_plan.period,
-        datasets,
-        revisions,
-        {layer_id: layer.bbox for layer_id, layer in scene_plan.layers.items()},
+    revisions = chunk_revisions(
+        datasets, period, lambda dataset, year, steps: _remote_revision(db_path, dataset, steps)
     )
+    recipe = make_recipe(geometry_id, id_bbox(area), datasets, period, revisions)
     request = {
         "area": area_spec,
+        "geometry_id": geometry_id,
         "layers": layers,
         "start": start,
         "end": end,
-        "local_revisions": {layer_id: local for layer_id, (_, local) in revisions.items()},
+        "revisions": {key: list(revision) for key, revision in revisions.items()},
         "title": title or (area.boundary["name"] if area.named else DRAWN_AREA_TITLE),
     }
 
-    return PreparedScene(scene_id, json.dumps(request))
+    return PreparedScene(recipe.scene_id, json.dumps(request))
 
 
 def _parse_body(body: bytes | str) -> JsonObject:
@@ -266,20 +266,52 @@ def _with_land_version(spec: JsonObject, area: Area) -> JsonObject:
     return {**spec, "land": area.land_version, "clip": land.CLIP_METHOD_VERSION, **neighbours}
 
 
-def _current_revisions(
-    db_path: Path | str, datasets: list[Dataset], scene_plan: Plan
-) -> dict[str, tuple[str | None, str | None]]:
-    """Return the (remote, local) revision of the planned periods of each time-varying dataset."""
+def current_recipe(request: JsonObject, area: Area, datasets: list[Dataset]) -> SceneRecipe:
+    """The pieces of a stored request as the sources hold them now.
+
+    The remote revisions are the stored ones, because they are only asked for at preparation,
+    while the steps and the local revisions are read fresh. The recipe has the request's scene
+    id exactly when no month or local file changed since the request was prepared.
+    """
+    start, end = request["start"], request["end"]
+    period = request_range(start, end, REQUEST_STEP) if start is not None else None
+    stored = {key: tuple(revision) for key, revision in request["revisions"].items()}
+
+    def stored_remote(dataset: SeriesDataset, year: int, steps: list[str]) -> str | None:
+        return stored[revision_key(dataset.id, year)][0]
+
+    revisions = chunk_revisions(datasets, period, stored_remote)
+    return make_recipe(request["geometry_id"], id_bbox(area), datasets, period, revisions)
+
+
+def chunk_revisions(
+    datasets: list[Dataset],
+    period: tuple[str, str] | None,
+    remote_of: Callable[[SeriesDataset, int, list[str]], str | None],
+) -> dict[str, Revision]:
+    """The (remote, local) revision of every year chunk of the series, by revision_key."""
     revisions = {}
     for dataset in datasets:
-        if dataset.time_varying:
-            steps = scene_plan.layers[dataset.id].steps
-            revisions[dataset.id] = (
-                _remote_revision(db_path, dataset, steps),
+        if not isinstance(dataset, SeriesDataset):
+            continue
+
+        for year, steps in chunk_steps(dataset, period).items():
+            revisions[revision_key(dataset.id, year)] = (
+                remote_of(dataset, year, steps),
                 dataset.local_revision(steps),
             )
 
     return revisions
+
+
+def id_bbox(area: Area) -> Bbox:
+    """The bounds of the area with the margin that layers pad their windows by.
+
+    Sources that cover only part of the world are matched against it, so the pieces of an
+    area are renamed when a source over its bounds is replaced.
+    """
+    west, south, east, north = unwrap(area.geom).bounds
+    return [west - PAD_DEG, south - PAD_DEG, east + PAD_DEG, north + PAD_DEG]
 
 
 def _remote_revision(db_path: Path | str, dataset: Dataset, steps: list[str]) -> str | None:
@@ -316,55 +348,3 @@ def _remote_revision(db_path: Path | str, dataset: Dataset, steps: list[str]) ->
         db.set_revision(db_path, cache_key, period, revision)
 
     return revision
-
-
-def compute_scene_id(
-    geometry_id: str,
-    layers: list[str],
-    period: tuple[str, str] | None,
-    datasets: list[Dataset],
-    revisions: dict[str, tuple[str | None, str | None]],
-    bboxes: dict[str, Bbox] | None = None,
-) -> str:
-    """Hash the canonical request with source identities and generator and bundle versions.
-
-    The versions are those of each dataset's main source and its fallback source. A geology layer
-    adds those of the regional sources over its bbox, which defaults to the whole world.
-
-    The terrain product (GLO-30 or GLO-90) follows from the area's size, so the geometry covers it.
-    A layer drawn from tiles hashes the tile URL, so switching to another copy renames its scenes.
-    `period` is the ISO date range [first day, day after the last), or None without series, so
-    the id does not depend on how the request spelled its start and end.
-    """
-    bboxes = bboxes or {}
-    versions = {
-        dataset.id: _source_versions(dataset, bboxes.get(dataset.id, WORLD_BBOX_DEG))
-        for dataset in datasets
-    }
-    synthetic = {dataset.id: dataset.synthetic for dataset in datasets}
-    dated_period = [*period, REQUEST_STEP] if period else None
-    tile_urls = {dataset.id: dataset.tiles["url"] for dataset in datasets if dataset.tiles}
-    content = [
-        geometry_id,
-        layers,
-        dated_period,
-        versions,
-        revisions,
-        synthetic,
-        tile_urls,
-        __version__,
-        VERSION,
-    ]
-
-    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:ID_CHARS]
-
-
-def _source_versions(dataset: Dataset, bbox: Bbox) -> list[str | None]:
-    """Return the main and fallback versions, using None for an unconfigured fallback.
-
-    A geology layer adds the id and version of each installed regional source over bbox, because
-    they change its content; a layer without any keeps the plain pair.
-    """
-    fallback_version = dataset.fallback.source.get("version") if dataset.fallback else None
-    regional = dataset.regional_versions(bbox) if isinstance(dataset, GeologyDataset) else []
-    return [dataset.source.get("version"), fallback_version, *regional]

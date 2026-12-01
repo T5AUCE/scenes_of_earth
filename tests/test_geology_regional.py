@@ -70,10 +70,9 @@ from soe.ingest.geology_regional import (
     ingest_gmna,
     ingest_sim3340,
 )
-from soe.scene_request import compute_scene_id
 from soe.sources import RealSource, SyntheticSource, make_registry
 from soe.sources.licences import SOURCES
-from tests.helpers import BOUNDARY, HASH_A, NAIROBI
+from tests.helpers import BOUNDARY, HASH_A, NAIROBI, scene_id_of
 
 SWITZERLAND = (5.9, 45.8, 10.5, 47.8)  # in the IGME5000 and EGDI footprints
 KENYA = (33.9, -4.7, 41.9, 5.0)  # outside every regional footprint
@@ -763,9 +762,8 @@ def test_regional_sources_are_absent_offline():
 def scene_id(folder: Path, layers: list[str], bbox: tuple[float, ...] | None = None) -> str:
     registry = make_registry(RealSource(cubes_dir=folder))
     datasets = [registry[layer_id] for layer_id in layers]
-    bboxes = dict.fromkeys(layers, bbox) if bbox else None
 
-    return compute_scene_id("poly:abc", layers, None, datasets, {}, bboxes)
+    return scene_id_of(datasets, bbox=bbox) if bbox else scene_id_of(datasets)
 
 
 def test_non_geology_scene_ids_ignore_installed_regional_sources(patchwork_cubes, tmp_path):

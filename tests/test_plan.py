@@ -10,7 +10,7 @@ from shapely.geometry import MultiPolygon, Polygon, box
 
 from soe.area_weights import area_weights
 from soe.areas import Area, AreaError, unwrap
-from soe.plan import plan, scene_datasets
+from soe.plan import YEAR_STEP_COUNT, plan, plan_area, plan_layer, scene_datasets
 from soe.sources import SyntheticSource, make_registry
 from tests.helpers import FIJI, LAND_COVER, NAIROBI, RAIN, TERRAIN, harmonic_island, plan_months
 
@@ -290,3 +290,79 @@ def test_scene_datasets_decide_beyond_60_north_by_the_area_outline():
     assert [dataset.title for dataset in inside] == ["beyond=False"]
     assert [dataset.title for dataset in beyond] == ["beyond=True"]
     assert scene_datasets(Area(NAIROBI), [RAIN]) == [RAIN]
+
+
+def test_layer_plan_does_not_depend_on_other_layers_planned_before_it():
+    area = Area(NAIROBI)
+    alone = plan_layer(plan_area(area), RAIN)
+
+    shared_plan = plan_area(area)
+    plan_layer(shared_plan, TERRAIN)
+    plan_layer(shared_plan, LAND_COVER)
+    after_others = plan_layer(shared_plan, RAIN)
+
+    assert after_others.bbox == alone.bbox
+    assert after_others.shape == alone.shape
+    assert after_others.factor == alone.factor
+    np.testing.assert_array_equal(after_others.mask, alone.mask)
+
+
+def test_series_layer_plan_matches_the_scene_plan_when_the_budget_is_not_tight():
+    area = Area(NAIROBI)
+
+    layer = plan_layer(plan_area(area), RAIN)
+    scene_layer = plan_months(area, [RAIN], 12).layers["chirps_monthly"]
+
+    assert layer.bbox == scene_layer.bbox
+    assert layer.factor == scene_layer.factor == 1
+    assert layer.steps == []
+
+
+def test_series_factor_is_chosen_by_the_year_budget(monkeypatch):
+    full = plan_layer(plan_area(Area(NAIROBI)), RAIN)
+    year_bytes = full.shape[0] * full.shape[1] * (2 * YEAR_STEP_COUNT + 1)
+
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", year_bytes // 2)
+    coarse = plan_layer(plan_area(Area(NAIROBI)), RAIN)
+
+    assert full.factor == 1
+    assert coarse.factor == 2
+    assert coarse.res == pytest.approx(2 * full.res)
+    assert any("averaged over 2x2 cells" in notice for notice in coarse.notices)
+
+
+def test_year_that_cannot_fit_even_coarsened_is_refused(monkeypatch):
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", 1)
+
+    with pytest.raises(AreaError, match="too large even at"):
+        plan_layer(plan_area(Area(NAIROBI)), RAIN)
+
+
+def test_period_that_the_scene_plan_refuses_does_not_limit_one_year_plans(monkeypatch):
+    area = Area(NAIROBI)
+    window = plan_layer(plan_area(area), RAIN)
+    cells = window.shape[0] * window.shape[1]
+    monkeypatch.setattr("soe.plan.MAX_SOURCE_CELL_STEPS", cells * YEAR_STEP_COUNT)
+
+    with pytest.raises(AreaError, match="too large to read"):
+        plan_months(area, [RAIN], months=120)
+
+    assert plan_layer(plan_area(area), RAIN).shape == window.shape
+
+
+def test_layer_plan_notes_the_part_of_the_area_outside_its_coverage():
+    area = Area(box(36.0, 58.0, 38.0, 62.0))
+
+    layer = plan_layer(plan_area(area), RAIN)
+
+    assert layer.clipped
+    assert any("lies outside" in notice for notice in layer.notices)
+    assert not plan_layer(plan_area(Area(NAIROBI)), RAIN).clipped
+
+
+def test_area_outside_a_layers_coverage_is_refused_for_that_layer_only():
+    arctic = plan_area(Area(box(36.0, 70.0, 38.0, 72.0)))
+
+    plan_layer(arctic, TERRAIN)
+    with pytest.raises(AreaError, match="outside Rainfall coverage"):
+        plan_layer(arctic, RAIN)

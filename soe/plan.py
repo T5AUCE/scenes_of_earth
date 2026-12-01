@@ -1,7 +1,8 @@
 """Plan a scene by choosing each layer's grid window, aggregation factor, mask and time steps."""
 
+from collections.abc import Callable
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import ceil
 
 import numpy as np
@@ -10,6 +11,7 @@ from rasterio.features import geometry_mask
 from rasterio.transform import Affine
 from shapely.geometry import mapping
 from shapely.geometry.base import BaseGeometry
+from shapely.prepared import prep
 
 from .area_weights import area_weights
 from .areas import MAX_LONGITUDE_DEG, WORLD_WIDTH_DEG, Area, AreaError, unwrap
@@ -25,12 +27,15 @@ from .sources import (
 from .sources.grid import WORLD_GRID
 
 MIN_CELLS = 25  # drawn shapes smaller than this are rejected
+SMALL_AREA_CHECK_FACTOR = 8  # areas this many times larger than MIN_CELLS cells cannot be too small
 PAD_DEG = 0.5  # each layer's window is padded to at least this size
 PADDED_NOTICE = f"The map area was padded to at least {PAD_DEG} x {PAD_DEG} degrees for context."
 AREA_TOLERANCE = 1e-9  # relative; below this a clipped area counts as unchanged
 
 MAX_SOURCE_CELL_STEPS = 100_000_000  # summed over series before any read
 MAX_OUTPUT_BYTES = 50_000_000  # raw arrays after aggregation
+MAX_YEAR_BYTES = 24_000_000  # raw arrays of one year of a series layer after aggregation
+YEAR_STEP_COUNT = 12  # series are budgeted and stored by whole years of monthly steps
 MAX_SERIES_RES_DEG = 0.4  # coarsest cell size a series may be averaged to
 RES_TOLERANCE_DEG = 1e-9
 
@@ -59,6 +64,7 @@ class LayerPlan:
     area_weights: np.ndarray  # float64 cosine times covered fraction
     coverage: Bbox  # [W, S, E, N] the dataset covers, 60N-limited for scenes wholly below it
     notices: list[str] = field(default_factory=list)
+    clipped: bool = False  # part of the outline lies outside this layer's coverage
 
 
 @dataclass
@@ -80,6 +86,17 @@ class _PlanCaches:
     geojson: dict[int, dict] = field(default_factory=dict)
     rings: dict[tuple, tuple] = field(default_factory=dict)
     weights: dict[tuple, np.ndarray] = field(default_factory=dict)
+    clips: dict[Bbox, BaseGeometry] = field(default_factory=dict)
+
+
+@dataclass
+class AreaPlan:
+    """What the area alone fixes, shared by the plans of its layers."""
+
+    geometry: BaseGeometry  # the whole outline, in one longitude frame
+    beyond: bool  # reaches past the legacy extent; see beyond_legacy_extent
+    notices: list[str]  # limits that come from the area's size
+    caches: _PlanCaches  # grids and masks that layers with the same grid and coverage share
 
 
 def plan(area: Area, datasets: list[Dataset], start: str | None, end: str | None) -> Plan:
@@ -144,6 +161,163 @@ def plan(area: Area, datasets: list[Dataset], start: str | None, end: str | None
     bbox = _enclosing_bbox([*(layer.bbox for layer in layers.values()), list(geometry.bounds)])
 
     return Plan(outline, layers, bbox, clipped, period, notices)
+
+
+def plan_area(area: Area) -> AreaPlan:
+    """Check the outline and collect what the area alone fixes, whatever layers and period.
+
+    Raises AreaError if the request is refused.
+    """
+    geometry = unwrap(area.geom)
+    _check_longitude_span(geometry)
+    caches = _PlanCaches()
+    notices = _small_area_notices(area, geometry, caches)
+
+    return AreaPlan(geometry, beyond_legacy_extent(geometry), notices, caches)
+
+
+def plan_layer(area_plan: AreaPlan, dataset: Dataset) -> LayerPlan:
+    """Work out the grid, mask and weights of one layer from the area and the layer alone.
+
+    The result never depends on other layers or on the period, so one piece built from it serves
+    every scene of the area. A series layer gets the aggregation factor that fits one year of
+    steps in MAX_YEAR_BYTES. Raises AreaError if the request is refused.
+    """
+    if not area_plan.beyond:
+        dataset = _limited_to_legacy_extent(dataset)
+
+    caches = area_plan.caches
+    geometry, notices = _clip_to_one_coverage(area_plan, dataset)
+    clipped = bool(notices)
+    window, padded = _layer_window(dataset, geometry)
+    if padded:
+        notices.append(PADDED_NOTICE)
+
+    if dataset.time_varying:
+        _check_year_source_size(window)
+        factor, window = _year_factor(
+            dataset,
+            window,
+            lambda snapped, factor: _ring_grid(dataset, geometry, snapped, factor, caches)[1],
+        )
+    else:
+        _check_static_size(dataset, geometry, window, caches)
+        factor = 1
+
+    layer_plan = _layer_plan(dataset, geometry, window, factor, [], notices, caches)
+    if dataset.time_varying:
+        # Ring growth after the first check can widen the window.
+        _check_year_source_size(dataset.grid.span(layer_plan.bbox))
+
+    return replace(layer_plan, clipped=clipped)
+
+
+def _clip_to_one_coverage(area_plan: AreaPlan, dataset: Dataset) -> tuple[BaseGeometry, list[str]]:
+    """The outline within the dataset's coverage, and a notice when part of it was cut off."""
+    extent = _extent(dataset.coverage)
+    clips = area_plan.caches.clips
+    part = clips.get(extent)
+    if part is None:
+        part = area_plan.geometry.intersection(shapely.box(*extent))
+        clips[extent] = part
+
+    if part.is_empty or part.area == 0:
+        raise AreaError(f"area is outside {dataset.title} coverage")
+
+    if part.area >= area_plan.geometry.area * (1 - AREA_TOLERANCE):
+        return part, []
+
+    return part, [f"Part of the area lies outside {dataset.title} coverage and has no data there."]
+
+
+def _check_year_source_size(window: CellSpan) -> None:
+    """Refuse a window whose one year of steps would exceed the source read cap."""
+    c0, c1, r0, r1 = window
+    if (c1 - c0) * (r1 - r0) * YEAR_STEP_COUNT > MAX_SOURCE_CELL_STEPS:
+        raise AreaError("area is too large to read; choose a smaller area")
+
+
+def _check_static_size(
+    dataset: Dataset, geometry: BaseGeometry, window: CellSpan, caches: _PlanCaches
+) -> None:
+    if _static_layer_bytes(dataset, geometry, window, caches) > MAX_OUTPUT_BYTES:
+        raise AreaError(f"{dataset.title} alone exceeds the size budget; choose a smaller area")
+
+
+def _year_factor(
+    dataset: Dataset, window: CellSpan, grid_shape_of: Callable[[CellSpan, int], tuple[int, int]]
+) -> tuple[int, CellSpan]:
+    """The smallest block-mean factor that fits a year of the series in MAX_YEAR_BYTES.
+
+    `grid_shape_of(window, factor)` gives the output grid of a snapped window. Also returns the
+    window snapped to whole blocks of that factor.
+    """
+    factor = 1
+    max_res = MAX_SERIES_RES_DEG + RES_TOLERANCE_DEG
+    while True:
+        snapped = _snap_window(window, factor)
+        if _layer_bytes(dataset, grid_shape_of(snapped, factor), YEAR_STEP_COUNT) <= MAX_YEAR_BYTES:
+            return factor, snapped
+
+        if dataset.grid.res * factor * 2 > max_res:
+            raise AreaError(f"area is too large even at {MAX_SERIES_RES_DEG:g} degree aggregation")
+
+        factor *= 2
+
+
+def check_coverage(area: Area, datasets: list[Dataset]) -> None:
+    """Refuse an area that lies outside the coverage of a layer, before any grid is made.
+
+    Raises AreaError. An area that only touches a coverage passes here, and planning refuses it.
+    """
+    geometry = unwrap(area.geom)
+    beyond = beyond_legacy_extent(geometry)
+    prepared = prep(geometry)
+    for dataset in datasets:
+        covering = dataset if beyond else _limited_to_legacy_extent(dataset)
+        if not prepared.intersects(shapely.box(*_extent(covering.coverage))):
+            raise AreaError(f"area is outside {dataset.title} coverage")
+
+
+def check_request_size(area: Area, datasets: list[Dataset]) -> None:
+    """Refuse a request that is too small or too large, from the area's bounds alone.
+
+    The estimates use each layer's window without the ring of real values, so they are cheap
+    even for a country and agree with planning except at an edge. Raises AreaError.
+    """
+    geometry = unwrap(area.geom)
+    _check_longitude_span(geometry)
+    if geometry.area < SMALL_AREA_CHECK_FACTOR * MIN_CELLS * WORLD_GRID.res**2:
+        _small_area_notices(area, geometry, _PlanCaches())
+
+    beyond = beyond_legacy_extent(geometry)
+    for dataset in datasets:
+        covering = dataset if beyond else _limited_to_legacy_extent(dataset)
+        bounds = _intersect_extents([_extent(covering.coverage), tuple(geometry.bounds)])
+        if bounds is None:
+            continue
+
+        window, _ = _layer_window(covering, shapely.box(*bounds))
+        _check_estimated_size(covering, window, geometry)
+
+
+def _check_estimated_size(dataset: Dataset, window: CellSpan, geometry: BaseGeometry) -> None:
+    if not dataset.time_varying:
+        bbox = dataset.grid.bbox(window)
+        res = dataset.res_for(bbox)
+        shape = (round((bbox[3] - bbox[1]) / res), round((bbox[2] - bbox[0]) / res))
+        if _checked_static_bytes(dataset, shape, bbox, geometry) > MAX_OUTPUT_BYTES:
+            raise AreaError(f"{dataset.title} alone exceeds the size budget; choose a smaller area")
+
+        return
+
+    _check_year_source_size(window)
+    _year_factor(dataset, window, _block_shape)
+
+
+def _block_shape(window: CellSpan, factor: int) -> tuple[int, int]:
+    c0, c1, r0, r1 = window
+    return (r1 - r0) // factor, (c1 - c0) // factor
 
 
 def scene_datasets(area: Area, datasets: list[Dataset]) -> list[Dataset]:
@@ -256,20 +430,26 @@ def _layer_windows(
     windows = {}
     padded = False
     for dataset in datasets:
-        grid = dataset.grid
-        limit_c0, limit_c1, limit_r0, limit_r1 = grid.span(_extent(dataset.coverage))
-        c0, c1, r0, r1 = grid.span(layer_geometries[dataset.id].bounds)
-        c0, c1 = max(c0, limit_c0), min(c1, limit_c1)
-        r0, r1 = max(r0, limit_r0), min(r1, limit_r1)
-
-        needed_cells = round(PAD_DEG / grid.res)
-        columns = _pad(c0, c1, limit_c0, limit_c1, needed_cells)
-        rows = _pad(r0, r1, limit_r0, limit_r1, needed_cells)
-        window = columns + rows
-        padded |= window != (c0, c1, r0, r1)
-        windows[dataset.id] = window
+        windows[dataset.id], was_padded = _layer_window(dataset, layer_geometries[dataset.id])
+        padded |= was_padded
 
     return windows, padded
+
+
+def _layer_window(dataset: Dataset, geometry: BaseGeometry) -> tuple[CellSpan, bool]:
+    """Anchor-grid cell window of one layer, padded; and whether it was padded."""
+    grid = dataset.grid
+    limit_c0, limit_c1, limit_r0, limit_r1 = grid.span(_extent(dataset.coverage))
+    c0, c1, r0, r1 = grid.span(geometry.bounds)
+    c0, c1 = max(c0, limit_c0), min(c1, limit_c1)
+    r0, r1 = max(r0, limit_r0), min(r1, limit_r1)
+
+    needed_cells = round(PAD_DEG / grid.res)
+    columns = _pad(c0, c1, limit_c0, limit_c1, needed_cells)
+    rows = _pad(r0, r1, limit_r0, limit_r1, needed_cells)
+    window = columns + rows
+
+    return window, window != (c0, c1, r0, r1)
 
 
 def _pad(
@@ -343,25 +523,35 @@ def _budget_after_static_layers(
         if dataset.time_varying:
             continue
 
-        _, grid_shape, bbox, _, _ = _ring_grid(
-            dataset, geometries[dataset.id], windows[dataset.id], 1, caches
-        )
-        tile_count = _tile_count(dataset, bbox, geometries[dataset.id])
-        if dataset.needs_tiles and tile_count == 0:
-            raise AreaError(f"{dataset.title} has no data in this area")
-
-        if dataset.max_tiles and tile_count > dataset.max_tiles:
-            raise AreaError(
-                f"{dataset.id} needs more than {dataset.max_tiles} source tiles; "
-                "choose a smaller area"
-            )
-
-        budget -= _layer_bytes(dataset, grid_shape)
+        budget -= _static_layer_bytes(dataset, geometries[dataset.id], windows[dataset.id], caches)
 
     if budget < 0:
         raise AreaError("the static layers alone exceed the size budget; choose a smaller area")
 
     return budget
+
+
+def _static_layer_bytes(
+    dataset: Dataset, geometry: BaseGeometry, window: CellSpan, caches: _PlanCaches
+) -> int:
+    """Raw bytes of a static layer, refusing a layer with no tiles or too many."""
+    _, grid_shape, bbox, _, _ = _ring_grid(dataset, geometry, window, 1, caches)
+    return _checked_static_bytes(dataset, grid_shape, bbox, geometry)
+
+
+def _checked_static_bytes(
+    dataset: Dataset, grid_shape: tuple[int, int], bbox: Bbox, geometry: BaseGeometry
+) -> int:
+    tile_count = _tile_count(dataset, bbox, geometry)
+    if dataset.needs_tiles and tile_count == 0:
+        raise AreaError(f"{dataset.title} has no data in this area")
+
+    if dataset.max_tiles and tile_count > dataset.max_tiles:
+        raise AreaError(
+            f"{dataset.id} needs more than {dataset.max_tiles} source tiles; choose a smaller area"
+        )
+
+    return _layer_bytes(dataset, grid_shape)
 
 
 def _tile_count(dataset: Dataset, bbox: Bbox, geometry: BaseGeometry) -> int:

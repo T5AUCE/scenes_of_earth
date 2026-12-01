@@ -40,11 +40,10 @@ from soe.ingest.geology_age import (
     build_geology_age_cog,
     ingest_geology_age,
 )
-from soe.scene_request import compute_scene_id
 from soe.sources import RealSource, SyntheticSource, make_registry
 from soe.sources.licences import SOURCES
 from soe.sources.lithology import LITHOLOGY_SOURCE_TAG
-from tests.helpers import BOUNDARY, HASH_A, NAIROBI
+from tests.helpers import BOUNDARY, HASH_A, NAIROBI, scene_id_of
 
 SOURCE_RES_DEG = 0.5
 ROOT = Path(__file__).resolve().parent.parent  # repo root for the CLI subprocess
@@ -439,7 +438,7 @@ def test_scene_ids_of_other_layers_do_not_change_when_the_age_map_is_added(tmp_p
     def scene_id(folder: Path) -> str:
         registry = make_registry(RealSource(cubes_dir=folder))
         datasets = [registry["terrain"], registry["esa_worldcover"]]
-        return compute_scene_id("poly:abc", ["terrain", "esa_worldcover"], None, datasets, {})
+        return scene_id_of(datasets)
 
     assert scene_id(age_cubes_dir) == scene_id(tmp_path)
 

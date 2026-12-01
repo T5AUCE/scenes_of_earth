@@ -45,12 +45,14 @@ export function mergingStore(
 
   return {
     async get(key, options) {
+      const startedMs = performance.now();
       try {
         const bytes = await fetching.get(key, options);
         noteFetch(bytes?.byteLength ?? 0);
         return bytes;
       } catch (error) {
         noteFailedFetch();
+        logFailedStoreRead(key, "zarr metadata", startedMs, error);
         throw error;
       }
     },
@@ -101,6 +103,7 @@ async function fetchGroup(
   options: FetchOptions,
 ) {
   const length = group.end - group.start;
+  const startedMs = performance.now();
 
   try {
     const bytes = await getRange(key, { offset: group.start, length }, options);
@@ -112,6 +115,7 @@ async function fetchGroup(
     }
   } catch (error) {
     noteFailedFetch();
+    logFailedStoreRead(key, "zarr range", startedMs, error);
     group.wanted.forEach((range) => range.reject(error));
   }
 }
@@ -122,12 +126,14 @@ async function fetchSuffix(
   range: Extract<zarr.RangeQuery, { suffixLength: number }>,
   options: FetchOptions,
 ): Promise<Uint8Array | undefined> {
+  const startedMs = performance.now();
   try {
     const bytes = await getRange(key, range, options);
     noteFetch(bytes?.byteLength ?? 0);
     return bytes;
   } catch (error) {
     noteFailedFetch();
+    logFailedStoreRead(key, "zarr range", startedMs, error);
     throw error;
   }
 }
@@ -147,4 +153,22 @@ export function noteFailedFetch(): void {
 export function resetFetchStats(): void {
   fetchStats.requests = 0;
   fetchStats.bytes = 0;
+}
+
+// The wrapper lacks the store base URL, so the key is logged as the failing address.
+function logFailedStoreRead(key: string, phase: string, startedMs: number, error: unknown) {
+  const failure = error as Error & { status?: unknown };
+  // Cancellation follows a newer request, so it never counts as a failed read.
+  if (failure?.name === "AbortError") return;
+
+  const elapsedMs = Math.round(performance.now() - startedMs);
+  const message = `${failure?.name ?? "Error"}: ${failure?.message ?? String(error)}`;
+  const status = typeof failure?.status === "number" ? failure.status : undefined;
+
+  if (status === undefined) {
+    console.warn("Zarr read failed", { url: key, phase, elapsedMs, error: message });
+    return;
+  }
+
+  console.warn("Zarr read failed", { url: key, phase, elapsedMs, error: message, status });
 }

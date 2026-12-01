@@ -53,7 +53,7 @@ SERIES_STEP_COST = 0.2
 PERCENTILE_SAMPLES_PER_BATCH = 100_000
 
 
-def _write_layers(
+def write_layers(
     temp_dir: Path,
     scene_plan: Plan,
     datasets: list[Dataset],
@@ -63,17 +63,17 @@ def _write_layers(
     """Validate statics before any bundle writer and write every layer reusing them."""
     ordered = sorted(datasets, key=lambda dataset: dataset.time_varying)
     costs = {
-        dataset.id: _layer_cost(dataset, scene_plan.layers[dataset.id], cache_dir)
+        dataset.id: layer_cost(dataset, scene_plan.layers[dataset.id], cache_dir)
         for dataset in ordered
     }
-    shares = _ProgressShares(progress, costs)
+    shares = ProgressShares(progress, costs)
     prefetched = _prefetch_statics(ordered, scene_plan, cache_dir, shares)
     root = zarr.open_group(str(temp_dir / "data.zarr"), mode="w", zarr_format=3)
     metadata = {}
     for dataset in ordered:
         layer_plan = scene_plan.layers[dataset.id]
         layer_group = root.create_group(dataset.id)
-        _write_coordinates_and_mask(layer_group, layer_plan)
+        write_coordinates_and_mask(layer_group, layer_plan)
 
         if dataset.id in prefetched:
             arrays, result = prefetched[dataset.id]
@@ -81,7 +81,7 @@ def _write_layers(
             if not isinstance(dataset, StaticDataset):
                 raise TypeError(f"{dataset.id}: prefetched a non-static layer")
 
-            _write_static_arrays(layer_group, dataset, layer_plan, arrays, result)
+            write_static_arrays(layer_group, dataset, layer_plan, arrays, result)
             metadata[dataset.id] = result
         elif isinstance(dataset, SeriesDataset):
             metadata[dataset.id] = _write_time_series(
@@ -93,7 +93,7 @@ def _write_layers(
     return metadata, root
 
 
-def _layer_cost(dataset: Dataset, layer_plan: LayerPlan, cache_dir: Path) -> float:
+def layer_cost(dataset: Dataset, layer_plan: LayerPlan, cache_dir: Path) -> float:
     """Estimated work of writing a layer, in the unit of STATIC_BLOCK_COST."""
     if isinstance(dataset, SeriesDataset):
         return len(layer_plan.steps) * SERIES_STEP_COST
@@ -105,7 +105,7 @@ def _layer_cost(dataset: Dataset, layer_plan: LayerPlan, cache_dir: Path) -> flo
     return dataset.block_count(layer_plan.bbox, read_geometry) * STATIC_BLOCK_COST
 
 
-class _ProgressShares:
+class ProgressShares:
     """Gives each layer a share of the progress bar by its cost; the bar never moves back."""
 
     def __init__(self, progress: ProgressCallback, costs: dict[str, float]) -> None:
@@ -133,7 +133,7 @@ class _ProgressShares:
 
 
 def _prefetch_statics(
-    ordered: list[Dataset], scene_plan: Plan, cache_dir: Path, shares: _ProgressShares
+    ordered: list[Dataset], scene_plan: Plan, cache_dir: Path, shares: ProgressShares
 ) -> dict[str, tuple[dict[str, np.ndarray], JsonObject]]:
     """Read static rasters and validate their summaries before any bundle writer runs."""
     prefetched = {}
@@ -142,14 +142,14 @@ def _prefetch_statics(
             continue
 
         layer_plan = scene_plan.layers[dataset.id]
-        prefetched[dataset.id] = _read_static_dataset(
+        prefetched[dataset.id] = read_static_dataset(
             dataset, layer_plan, cache_dir, shares.for_layer(dataset.id)
         )
 
     return prefetched
 
 
-def _read_static_dataset(
+def read_static_dataset(
     dataset: StaticDataset, layer_plan: LayerPlan, cache_dir: Path, progress: LayerProgress
 ) -> tuple[dict[str, np.ndarray], JsonObject]:
     """Return the cached static read with its validated summary result."""
@@ -187,14 +187,14 @@ def _kept_provenance(codes: np.ndarray, layer_plan: LayerPlan) -> np.ndarray:
     return np.where(layer_plan.mask != 0, codes, 0).astype("uint8")
 
 
-def _write_coordinates_and_mask(layer_group: zarr.Group, layer_plan: LayerPlan) -> None:
+def write_coordinates_and_mask(layer_group: zarr.Group, layer_plan: LayerPlan) -> None:
     """Write cell-centre coordinates and the area mask."""
     height, width = layer_plan.shape
     longitude, latitude = _coordinates(layer_plan.transform, height, width)
 
-    _write_array(layer_group, "lon", longitude, ["lon"], {"units": "degrees_east"})
-    _write_array(layer_group, "lat", latitude, ["lat"], {"units": "degrees_north"})
-    _write_array(
+    write_array(layer_group, "lon", longitude, ["lon"], {"units": "degrees_east"})
+    write_array(layer_group, "lat", latitude, ["lat"], {"units": "degrees_north"})
+    write_array(
         layer_group,
         "mask",
         layer_plan.mask,
@@ -210,7 +210,7 @@ def _coordinates(transform: Affine, height: int, width: int) -> tuple[np.ndarray
     return longitude, latitude
 
 
-def _write_static_arrays(
+def write_static_arrays(
     layer_group: zarr.Group,
     dataset: StaticDataset,
     layer_plan: LayerPlan,
@@ -225,22 +225,22 @@ def _write_static_arrays(
     for role, spec in dataset.roles.items():
         if role == "provenance":
             continue
-        _write_array(
+        write_array(
             layer_group,
             spec.name,
             _fill_outside(arrays[role], layer_plan.mask, spec),
             ["lat", "lon"],
-            _attributes(spec),
+            role_attributes(spec),
             spec.fill,
         )
     if "used_sources" in result:
-        _write_array(
+        write_array(
             layer_group,
             PROVENANCE_ROLE.name,
             arrays["provenance"],
             ["lat", "lon"],
             {
-                **_attributes(PROVENANCE_ROLE),
+                **role_attributes(PROVENANCE_ROLE),
                 "flag_values": list(CODE_VALUES),
                 "flag_meanings": list(CODE_MEANINGS),
             },
@@ -257,7 +257,7 @@ def _fill_outside(data: np.ndarray, mask: np.ndarray, spec: Role) -> np.ndarray:
     return np.where(valid, data, spec.fill).astype(data.dtype)
 
 
-def _attributes(spec: Role) -> JsonObject:
+def role_attributes(spec: Role) -> JsonObject:
     """The CF attributes of a role's array; the scale and offset are always set."""
     labels = {"units": spec.units, "long_name": spec.long_name}
     return {
@@ -277,17 +277,17 @@ def _write_time_series(
     area_mask = layer_plan.mask == MASK_INSIDE
     stored_mask = layer_plan.mask != 0
 
-    _write_time_coordinate(layer_group, steps)
-    series = _create_time_array(layer_group, dataset, spec, layer_plan)
+    write_time_coordinate(layer_group, steps)
+    series = create_time_array(layer_group, dataset, spec, layer_plan)
     statistics = _StatisticsAccumulator()
     area_accumulator = AreaSeriesAccumulator(layer_plan.area_weights, dataset.fallback is not None)
-    provenance = _Provenance(area_mask, stored_mask, step_count)
-    worker_count = _choose_worker_count(layer_plan)
+    provenance = Provenance(area_mask, stored_mask, step_count)
+    worker_count = choose_worker_count(layer_plan)
 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         for batch_start in range(0, step_count, BATCH_SIZE):
             batch_steps = steps[batch_start : batch_start + BATCH_SIZE]
-            raster_batch, filled_batch = _read_batch(executor, dataset, layer_plan, batch_steps)
+            raster_batch, filled_batch = read_batch(executor, dataset, layer_plan, batch_steps)
 
             statistics.add(raster_batch, area_mask)
             # Area means use decoded values before packing, so quantizing never shapes them.
@@ -317,20 +317,20 @@ def _write_time_series(
 
 
 def _write_provenance(
-    layer_group: zarr.Group, dataset: SeriesDataset, steps: list[str], provenance: "_Provenance"
+    layer_group: zarr.Group, dataset: SeriesDataset, steps: list[str], provenance: "Provenance"
 ) -> JsonObject:
     """Write the `source` array when the fallback gave a value, and return the layer's notes."""
     if dataset.fallback is None:
         return {}
 
     if provenance.fallback_used:
-        _write_array(
+        write_array(
             layer_group,
             SOURCE_ROLE.name,
             provenance.codes(),
             ["lat", "lon"],
             {
-                **_attributes(SOURCE_ROLE),
+                **role_attributes(SOURCE_ROLE),
                 "flag_values": [FROM_MAIN, FROM_FALLBACK, FROM_MAIN | FROM_FALLBACK],
                 "flag_meanings": "main fallback main_and_fallback",
             },
@@ -343,13 +343,14 @@ def _write_provenance(
     }
 
 
-class _Provenance:
+class Provenance:
     """Track area provenance while crediting fallback data stored in the hidden ring too."""
 
     def __init__(self, area_mask: np.ndarray, stored_mask: np.ndarray, step_count: int) -> None:
         self._area_mask = area_mask
         self._stored_mask = stored_mask
         self._step_filled = np.zeros(step_count, bool)
+        self._step_filled_stored = np.zeros(step_count, bool)
         self._from_main = np.zeros(area_mask.shape, bool)
         self._from_fallback = np.zeros(area_mask.shape, bool)
         self._missing = np.zeros(area_mask.shape, bool)  # lacks a value in some step
@@ -358,6 +359,16 @@ class _Provenance:
     def fallback_used(self) -> bool:
         """Return whether any stored value came from the fallback and needs attribution."""
         return bool((self._from_fallback & self._stored_mask).any())
+
+    @property
+    def step_filled(self) -> list[bool]:
+        """Return, for each step, whether the fallback gave a value to a cell inside the area."""
+        return self._step_filled.tolist()
+
+    @property
+    def step_filled_stored(self) -> list[bool]:
+        """Return, for each step, whether the fallback gave a value to any stored cell."""
+        return self._step_filled_stored.tolist()
 
     @property
     def fallback_cells(self) -> int:
@@ -376,7 +387,14 @@ class _Provenance:
 
         batch_end = batch_start + len(filled)
         self._step_filled[batch_start:batch_end] = (filled & self._area_mask).any(axis=(1, 2))
+        self._step_filled_stored[batch_start:batch_end] = (filled & self._stored_mask).any(
+            axis=(1, 2)
+        )
         self._missing |= (~present).any(axis=0)
+
+    def gaps(self) -> np.ndarray:
+        """Return 1 for each cell inside the area that lacked a value in some step, else 0."""
+        return (self._missing & self._area_mask).astype("uint8")
 
     def codes(self) -> np.ndarray:
         """Return each cell's code, adding FROM_MAIN and FROM_FALLBACK when both gave values."""
@@ -402,12 +420,12 @@ class _Provenance:
         return notices
 
 
-def _write_time_coordinate(layer_group: zarr.Group, steps: list[str]) -> None:
+def write_time_coordinate(layer_group: zarr.Group, steps: list[str]) -> None:
     """Write dates as integer days since the Unix epoch."""
     days_since_epoch = np.array(
         [(date.fromisoformat(step) - UNIX_EPOCH).days for step in steps], dtype="int32"
     )
-    _write_array(
+    write_array(
         layer_group,
         "time",
         days_since_epoch,
@@ -416,7 +434,7 @@ def _write_time_coordinate(layer_group: zarr.Group, steps: list[str]) -> None:
     )
 
 
-def _create_time_array(
+def create_time_array(
     layer_group: zarr.Group, dataset: SeriesDataset, spec: Role, layer_plan: LayerPlan
 ) -> zarr.Array:
     """Create the chunked and sharded Zarr array for a time series."""
@@ -440,9 +458,9 @@ def _create_time_array(
 def _series_attributes(dataset: SeriesDataset, spec: Role) -> JsonObject:
     """The attributes of a role, plus the CF cell_methods of the dataset's period summary."""
     if dataset.cell_method is None:
-        return _attributes(spec)
+        return role_attributes(spec)
 
-    return {**_attributes(spec), "cell_methods": f"time: {dataset.cell_method}"}
+    return {**role_attributes(spec), "cell_methods": f"time: {dataset.cell_method}"}
 
 
 class _StatisticsAccumulator:
@@ -497,7 +515,7 @@ class _StatisticsAccumulator:
         return np.percentile(np.concatenate(self._samples), percentiles).tolist()
 
 
-def _choose_worker_count(layer_plan: LayerPlan) -> int:
+def choose_worker_count(layer_plan: LayerPlan) -> int:
     """Limit concurrent raster reads using the estimated memory budget."""
     height, width = layer_plan.shape
     estimated_bytes_per_step = height * width * layer_plan.factor**2 * ESTIMATED_BYTES_PER_CELL
@@ -506,9 +524,10 @@ def _choose_worker_count(layer_plan: LayerPlan) -> int:
     return max(1, min(MAX_WORKERS, workers_allowed_by_memory))
 
 
-def _read_batch(
+def read_batch(
     executor: ThreadPoolExecutor, dataset: SeriesDataset, layer_plan: LayerPlan, steps: list[str]
 ) -> FilledStep:
+    """Read the raster of each step, flagging the cells that took fallback values if it has any."""
     rasters = list(
         executor.map(
             lambda step: dataset.read_step_filled(step, layer_plan.bbox, layer_plan.factor), steps
@@ -521,7 +540,7 @@ def _read_batch(
     return FilledStep(values, np.stack([raster.filled for raster in rasters]))
 
 
-def _write_array(
+def write_array(
     group: zarr.Group,
     name: str,
     data: np.ndarray,
@@ -529,6 +548,7 @@ def _write_array(
     attributes: JsonObject | None = None,
     fill_value: int | None = None,
 ) -> zarr.Array:
+    """Create a one-chunk compressed array with its data in the group and return it."""
     array = group.create_array(
         name,
         shape=data.shape,

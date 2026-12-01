@@ -19,7 +19,7 @@ from shapely.geometry.base import BaseGeometry
 from soe import build as build_module
 from soe import db
 from soe.areas import Area, AreaError
-from soe.build import SourceChanged, build_scene
+from soe.build import build_scene
 from soe.bundle import JsonObject, validate
 from soe.land import (
     OUTLINE_PRECISION_DEG,
@@ -63,7 +63,6 @@ from tests.helpers import (
     NAIROBI,
     RAIN,
     TERRAIN,
-    ReingestedSource,
     build_nairobi,
     harmonic_island,
     plan_months,
@@ -1013,7 +1012,7 @@ def test_empty_terrain_fails_before_any_bundle_writer_and_reads_once(tmp_path, m
         opens.append("open")
         return original_open(*args, **kwargs)
 
-    monkeypatch.setattr("soe.layer_writer._write_array", record_write)
+    monkeypatch.setattr("soe.layer_writer.write_array", record_write)
     monkeypatch.setattr(zarr, "open_group", record_open)
 
     with pytest.raises(AreaError):
@@ -1276,75 +1275,6 @@ def test_temperature_gaps_take_era5_and_keep_land_values(tmp_path):
     assert np.isnan(land).any() and filled.filled.any()
     assert np.allclose(decoded[stored_land], land[stored_land], atol=0.051)
     assert np.array_equal(codes == 2, np.isnan(land) & (mask == 1))
-
-
-def prepared_local_revisions(dataset: SeriesDataset) -> dict[str, str | None]:
-    return {dataset.id: dataset.local_revision(dataset.steps("2015-01-01", "2015-03-01"))}
-
-
-@pytest.mark.parametrize("layer_id", ["chirps_monthly", "era5land_temperature"])
-def test_build_refuses_a_scene_whose_source_changed_while_it_was_queued(tmp_path, layer_id):
-    source = ReingestedSource()
-    dataset = make_registry(source)[layer_id]
-    expected = prepared_local_revisions(dataset)
-
-    source.reingest()
-
-    with pytest.raises(SourceChanged):
-        build_scene(
-            HASH_A,
-            Area(NAIROBI, BOUNDARY),
-            "2015-01",
-            "2015-02",
-            [dataset],
-            "T",
-            tmp_path,
-            local_revisions=expected,
-        )
-
-    assert source.reads == 0
-    assert not (tmp_path / HASH_A).exists()
-
-
-@pytest.mark.parametrize("layer_id", ["chirps_monthly", "era5land_temperature"])
-def test_build_publishes_nothing_when_the_source_changes_between_months(tmp_path, layer_id):
-    source = ReingestedSource(reads_before_reingest=1)
-    dataset = make_registry(source)[layer_id]
-    expected = prepared_local_revisions(dataset)
-
-    with pytest.raises(SourceChanged):
-        build_scene(
-            HASH_A,
-            Area(NAIROBI, BOUNDARY),
-            "2015-01",
-            "2015-02",
-            [dataset],
-            "T",
-            tmp_path,
-            local_revisions=expected,
-        )
-
-    assert source.reads >= 1
-    assert not (tmp_path / HASH_A).exists()
-    assert not list((tmp_path / ".tmp").iterdir())
-
-
-def test_build_with_unchanged_local_revisions_publishes(tmp_path):
-    source = SyntheticSource()
-    rain = make_registry(source)["chirps_monthly"]
-
-    build_scene(
-        HASH_A,
-        Area(NAIROBI, BOUNDARY),
-        "2015-01",
-        "2015-02",
-        [rain],
-        "T",
-        tmp_path,
-        local_revisions=prepared_local_revisions(rain),
-    )
-
-    assert (tmp_path / HASH_A / "scene.json").exists()
 
 
 def test_preliminary_rain_months_without_fallback_use_carry_no_rain_notice(tmp_path):
@@ -2022,7 +1952,7 @@ def test_border_runs_cover_exactly_the_border_vertices():
     outline = box(0, 0, 1, 1)
     border = LineString([(1, 0), (1, 1)])
 
-    runs = build_module._border_runs(outline, border, MultiLineString())
+    runs = build_module.border_runs(outline, border, MultiLineString())
 
     ring = list(outline.exterior.coords)
     first, last = runs[0][1], runs[0][2]
@@ -2035,7 +1965,7 @@ def test_border_runs_tell_disputed_stretches_from_solid_ones():
     solid = LineString([(1, 0), (1, 1)])
     disputed = LineString([(1, 1), (1, 2)])
 
-    runs = build_module._border_runs(outline, solid, disputed)
+    runs = build_module.border_runs(outline, solid, disputed)
 
     ring = list(outline.exterior.coords)
     stretches = {kind: [ring[i] for i in range(first, last + 1)] for _, first, last, kind in runs}
@@ -2048,7 +1978,7 @@ def test_border_runs_count_rings_over_polygons_then_holes_in_written_order():
     hole_edge = LineString([(1, 1), (1, 2)])
     second_edge = LineString([(10, 1), (10, 0)])
 
-    runs = build_module._border_runs(
+    runs = build_module.border_runs(
         MultiPolygon([first, second]), MultiLineString([hole_edge, second_edge]), MultiLineString()
     )
 
@@ -2064,7 +1994,7 @@ def test_border_run_across_the_ring_start_becomes_two_runs():
     ring = list(outline.exterior.coords)
     border = LineString([ring[-2], ring[0], ring[1]])
 
-    runs = build_module._border_runs(outline, border, MultiLineString())
+    runs = build_module.border_runs(outline, border, MultiLineString())
 
     assert [(first, last) for _, first, last, _ in runs] == [(0, 1), (len(ring) - 2, len(ring) - 1)]
 
@@ -2073,7 +2003,7 @@ def test_border_runs_match_borders_that_the_outline_rounding_moves():
     outline = shapely.set_precision(Polygon([(0, 0), (1.000004, 0), (1.000004, 1), (0, 1)]), 1e-5)
     border = LineString([(1.000004, 0), (1.000004, 1)])
 
-    runs = build_module._border_runs(outline, border, MultiLineString())
+    runs = build_module.border_runs(outline, border, MultiLineString())
 
     assert len(runs) == 1
 

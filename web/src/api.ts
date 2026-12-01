@@ -113,10 +113,75 @@ async function request<T>(
   init?: RequestInit,
   timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
-  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.ok) throw await apiErrorFrom(response);
+  const startedMs = performance.now();
+  const phase = phaseForUrl(url);
 
-  return response.json();
+  let response: Response;
+  try {
+    response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (error) {
+    logFailedRead(url, phase, startedMs, error);
+    throw error;
+  }
+
+  if (!response.ok) {
+    const failure = await apiErrorFrom(response);
+    logFailedRead(url, phase, startedMs, failure, failure.status);
+    throw failure;
+  }
+
+  try {
+    return await response.json();
+  } catch (error) {
+    logFailedRead(url, phase, startedMs, error);
+    throw error;
+  }
+}
+
+// The log names the bundle file so the next failure trace shows which request failed.
+function phaseForUrl(url: string) {
+  if (url.includes("area.geojson")) return "area.geojson";
+  if (url.includes("scene.json")) return "scene.json";
+  return "json";
+}
+
+function logFailedRead(
+  url: string,
+  phase: string,
+  startedMs: number,
+  error: unknown,
+  status?: number,
+) {
+  const failure = error as Error;
+  // Cancellation follows a newer request, so it never counts as a failed read.
+  if (failure?.name === "AbortError") return;
+
+  // Missing areas and pending builds are normal answers, so only real server failures warn.
+  if (status !== undefined && (status < 500 || status === 503)) return;
+
+  const elapsedMs = Math.round(performance.now() - startedMs);
+  const message = `${failure?.name ?? "Error"}: ${failure?.message ?? String(error)}`;
+  const timedOut = failure?.name === "TimeoutError";
+
+  if (status === undefined) {
+    console.warn("Request failed", {
+      url,
+      phase,
+      elapsedMs,
+      error: message,
+      ...(timedOut ? { timeout: true } : {}),
+    });
+    return;
+  }
+
+  console.warn("Request failed", {
+    url,
+    phase,
+    elapsedMs,
+    error: message,
+    status,
+    ...(timedOut ? { timeout: true } : {}),
+  });
 }
 
 async function apiErrorFrom(response: Response) {

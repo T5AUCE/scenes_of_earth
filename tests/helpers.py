@@ -2,11 +2,13 @@
 
 import json
 import math
+import time
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import zarr
+from fastapi.testclient import TestClient
 from shapely.geometry import MultiPolygon, Polygon, box
 
 from soe import db
@@ -15,7 +17,10 @@ from soe.build import build_scene
 from soe.bundle import JsonObject
 from soe.ingest.cubes import write_months
 from soe.ingest.era5 import INGEST_SPECS
+from soe.piece_ids import Revision
 from soe.plan import Plan, plan
+from soe.recipe import SceneRecipe, make_recipe
+from soe.scene_request import chunk_revisions, id_bbox
 from soe.sources import (
     CHIRPS_CUBE,
     CellWindow,
@@ -24,7 +29,11 @@ from soe.sources import (
     Grid,
     SyntheticSource,
     make_registry,
+    request_range,
 )
+
+POLL_ATTEMPTS = 100
+POLL_INTERVAL_SECS = 0.1
 
 NAIROBI = box(36.5, -1.5, 37.5, -0.5)
 FIJI = MultiPolygon([box(178, -19, 180, -17), box(-180, -19, -178, -17)])
@@ -46,6 +55,8 @@ BOUNDARY = {
 }
 
 HASH_A, HASH_B, HASH_C = "a" * 20, "b" * 20, "c" * 20
+
+WORLD_BBOX = (-180.0, -90.0, 180.0, 90.0)
 
 CONTRACT_VERSION = "1.0"  # scene.json format that the validator accepts
 GENERATOR_VERSION = "0.9.1"  # soe release that writes the current bundles
@@ -71,6 +82,46 @@ def write_updating_chirps_cube(cubes_dir: Path) -> None:
     group.create_array(CHIRPS_CUBE.array, shape=(1, 1, 1), dtype=CHIRPS_CUBE.dtype)
     group.attrs["months"] = {"2016-01": "0001:final"}
     group.attrs["pending"] = ["2016-01"]
+
+
+def wait_for_build(client: TestClient, scene_id: str) -> JsonObject:
+    """Poll until the scene is done or failed; raise on timeout."""
+    for _ in range(POLL_ATTEMPTS):
+        scene = client.get(f"/api/scenes/{scene_id}").json()
+        if scene["status"] in ("done", "failed"):
+            return scene
+
+        time.sleep(POLL_INTERVAL_SECS)
+
+    raise AssertionError("timeout")
+
+
+def scene_id_of(
+    datasets: list[Dataset],
+    geometry_id: str = "poly:abc",
+    bbox: tuple[float, ...] = WORLD_BBOX,
+    period: tuple[str, str] | None = None,
+    revisions: dict[str, Revision] | None = None,
+) -> str:
+    """The id of a scene of these datasets, which needs no plan and no read."""
+    return make_recipe(geometry_id, bbox, datasets, period, revisions or {}).scene_id
+
+
+def recipe_of(
+    area: Area,
+    datasets: list[Dataset],
+    start: str = "2015-01",
+    end: str = "2015-06",
+    geometry_id: str = "g",
+) -> SceneRecipe:
+    """The pieces of a scene of synthetic datasets, over the months start..end if it has series."""
+    series = any(dataset.time_varying for dataset in datasets)
+    period = request_range(start, end, "P1M") if series else None
+    revisions = chunk_revisions(
+        datasets, period, lambda dataset, year, steps: dataset.remote_revision(steps)
+    )
+
+    return make_recipe(geometry_id, id_bbox(area), datasets, period, revisions)
 
 
 def plan_months(area: Area, datasets: list[Dataset], months: int = 12) -> Plan:

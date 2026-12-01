@@ -18,7 +18,7 @@ from soe import api, db
 from soe.api import QUEUE_RETRY_AFTER_SECS, SOURCE_RETRY_AFTER_SECS, create_app
 from soe.bundle import SYNTHETIC_DATA_CREDIT, JsonObject, validate
 from soe.land import write_land_store
-from soe.scene_request import ID_CHARS
+from soe.piece_ids import ID_CHARS
 from soe.sources import (
     SOURCES,
     CellWindow,
@@ -495,9 +495,10 @@ def test_coverage_without_room_for_whole_aggregation_blocks_is_refused_before_re
 
     with TestClient(app) as client:
         response = client.post("/api/scenes", json=request)
+        failed = wait_for(client, response.json()["id"])
 
-    assert response.status_code == 422
-    assert "whole aggregation cells within source coverage" in response.text
+    assert response.status_code == 202
+    assert "whole aggregation cells within source coverage" in failed["error"]
     assert source.reads == 0
 
 
@@ -574,27 +575,34 @@ def test_rejections_happen_before_any_read(env):
 
     cases = [
         {"area": {"type": "polygon", "geometry": tiny}},
+        {
+            "area": {"type": "polygon", "geometry": mapping(box(-100, -50, 70, 60))},
+            "layers": ["terrain"],
+        },
         {"start": "1980-01"},
         {"start": "2016-01", "end": "2015-01"},
         {"end": "2030-01"},
         {"layers": ["lava"]},
         {"layers": ["rain"]},
         {"area": {"type": "polygon", "geometry": {"type": "Point", "coordinates": [0, 0]}}},
-        {
-            "area": {"type": "polygon", "geometry": mapping(box(-60, -20, 40, 10))},
-            "start": "1981-01",
-            "end": "2026-08",
-        },
-        {
-            "area": {"type": "polygon", "geometry": mapping(box(-100, -50, 70, 60))},
-            "layers": ["terrain"],
-        },
     ]
 
     for extra in cases:
         response = client.post("/api/scenes", json={**body(), **extra})
         assert response.status_code == 422, (extra, response.text)
 
+    assert source.reads == 0
+
+
+def test_period_too_long_for_the_v1_bundle_fails_the_build_before_any_read(env):
+    client, source, _ = env
+    area = {"type": "polygon", "geometry": mapping(box(-60, -20, 40, 10))}
+
+    response = client.post("/api/scenes", json=body(area=area, start="1981-01", end="2026-08"))
+    failed = wait_for(client, response.json()["id"])
+
+    assert response.status_code == 202
+    assert "too large to read" in failed["error"]
     assert source.reads == 0
 
 
@@ -1335,6 +1343,55 @@ def test_scene_files_keep_byte_ranges_without_gzip(env):
     assert whole.status_code == 200
     assert "content-encoding" not in whole.headers
     assert whole.content == payload
+
+
+def test_bundle_json_files_are_gzipped_while_zarr_and_ranges_stay_exact(env):
+    client, _, tmp_path = env
+    scene_id = "0" * ID_CHARS
+    scene_dir = tmp_path / "scenes" / scene_id
+    scene_dir.mkdir(parents=True)
+    scene_payload = b'{"id": "' + b"x" * 5000 + b'"}'
+    area_payload = b'{"type": "Feature", "pad": "' + b"y" * 5000 + b'"}'
+    zarr_payload = b'{"zarr_format": 3, "pad": "' + b"z" * 5000 + b'"}'
+    (scene_dir / "scene.json").write_bytes(scene_payload)
+    (scene_dir / "area.geojson").write_bytes(area_payload)
+    zarr_dir = scene_dir / "data.zarr"
+    zarr_dir.mkdir()
+    (zarr_dir / "zarr.json").write_bytes(zarr_payload)
+
+    for name, payload in (("scene.json", scene_payload), ("area.geojson", area_payload)):
+        plain = client.get(f"/scenes/{scene_id}/{name}", headers={"Accept-Encoding": "identity"})
+        gzipped = client.get(f"/scenes/{scene_id}/{name}", headers={"Accept-Encoding": "gzip"})
+
+        assert plain.content == payload
+        assert "content-encoding" not in plain.headers
+        assert gzipped.headers["content-encoding"] == "gzip"
+        assert gzipped.content == payload
+        assert "immutable" in gzipped.headers["cache-control"]
+        assert "accept-encoding" in gzipped.headers["vary"].lower()
+
+        cached = client.get(
+            f"/scenes/{scene_id}/{name}",
+            headers={"Accept-Encoding": "gzip", "If-None-Match": gzipped.headers["etag"]},
+        )
+
+        assert cached.status_code == 304
+
+    zarr_response = client.get(
+        f"/scenes/{scene_id}/data.zarr/zarr.json", headers={"Accept-Encoding": "gzip"}
+    )
+
+    assert zarr_response.status_code == 200
+    assert "content-encoding" not in zarr_response.headers
+    assert zarr_response.content == zarr_payload
+
+    partial = client.get(
+        f"/scenes/{scene_id}/scene.json", headers={"Range": "bytes=0-99", "Accept-Encoding": "gzip"}
+    )
+
+    assert partial.status_code == 206
+    assert "content-encoding" not in partial.headers
+    assert partial.content == scene_payload[:100]
 
 
 def test_sample_areas_seed_only_in_synthetic_mode_and_when_empty(tmp_path, monkeypatch):

@@ -10,36 +10,21 @@ from shapely.geometry import box, mapping
 from soe import db, land
 from soe.areas import AreaError
 from soe.land import write_land_store
+from soe.piece_ids import ID_CHARS
 from soe.scene_request import (
     DRAWN_AREA_TITLE,
-    ID_CHARS,
     LAND_CHANGED_MESSAGE,
     PreparedScene,
     check_period,
-    compute_scene_id,
     prepare_scene,
     resolve_area,
 )
-from soe.sources import (
-    CubeSpec,
-    RealSource,
-    Registry,
-    SeriesDataset,
-    SourceUnavailable,
-    SyntheticSource,
-    make_registry,
-    request_range,
-)
+from soe.sources import CubeSpec, SourceUnavailable, SyntheticSource, make_registry
 from tests.conftest import RevisionSource
-from tests.helpers import RAIN, boundary_row, write_cube
+from tests.helpers import RAIN, boundary_row
 
 SQUARE = mapping(box(36.5, -1.5, 37.5, -0.5))
 LAND_VERSION = "2026-11-14"
-PINNED_REVISION = "Tue, 01 Sep 2015 00:00:00 GMT"
-PINNED_SCENE_ID = "e5878479ec2e64144ba8"  # Computed for soe 0.9.1 and scene format 1.0.
-IN_RANGE_SCENE_ID = "bf9e33fa9ef71f69ec15"  # Nairobi square under format 1.0.
-EDGE_SCENE_ID = "ffb7a8124d0f4328ca61"  # A polygon ending just below 60N under format 1.0.
-PREVIOUS_SCENE_ID = "51c67b0430f967920733"  # The same inputs under soe 0.9.0.
 
 
 def db_path_of(tmp_path: Path, name: str) -> str:
@@ -130,7 +115,7 @@ def test_fresh_stored_revision_is_not_asked_again(db_path, revision_source):
 def test_synthetic_backend_does_not_touch_the_revision_table(db_path):
     prepare_scene(db_path, make_registry(SyntheticSource()), request_body())
 
-    assert db.get_revision(db_path, "chirps_monthly:remote", "2015-01-01/2015-06-01") is None
+    assert db.get_revision(db_path, "chirps_monthly:remote", "2015-01-01/2015-12-01") is None
 
 
 def test_changed_revision_after_recovery_gives_a_new_scene_id(
@@ -146,87 +131,16 @@ def test_changed_revision_after_recovery_gives_a_new_scene_id(
     assert second.scene_id != first.scene_id
 
 
-def test_scene_id_is_unchanged_for_known_inputs(tmp_path):
-    assert known_scene_id(tmp_path) == PINNED_SCENE_ID
-
-
 def polygon_scene_id(db_path: str, bounds: tuple[float, float, float, float]) -> str:
     area = {"type": "polygon", "geometry": mapping(box(*bounds))}
     registry = make_registry(SyntheticSource())
     return prepare_scene(db_path, registry, request_body(area=area)).scene_id
 
 
-def test_polygons_wholly_below_60_north_keep_their_scene_id(db_path):
-    assert polygon_scene_id(db_path, (36.5, -1.5, 37.5, -0.5)) == IN_RANGE_SCENE_ID
-    assert polygon_scene_id(db_path, (36, 59, 37, 59.9999)) == EDGE_SCENE_ID
-
-
 def test_polygon_crossing_60_north_gets_a_new_scene_id(db_path):
     crossing = polygon_scene_id(db_path, (36, 58, 38, 62))
 
     assert crossing != polygon_scene_id(db_path, (36, 58, 38, 60))
-    assert crossing != "706ce67fff9b7f9455f4"  # The id it had when its outline was clipped.
-
-
-def known_scene_id(tmp_path: Path) -> str:
-    """Return the id of the pinned inputs."""
-    write_cube(tmp_path, "era5_precipitation", 0)
-    registry = make_registry(RealSource(cubes_dir=tmp_path))
-    return compute_scene_id(
-        "poly:abc",
-        ["chirps_monthly", "terrain"],
-        ("2015-01-01", "2015-07-01"),
-        [registry["chirps_monthly"], registry["terrain"]],
-        {"chirps_monthly": (PINNED_REVISION, "local")},
-    )
-
-
-def test_rain_scene_id_differs_from_the_one_older_generator_bundles_have(tmp_path):
-    assert known_scene_id(tmp_path) != PREVIOUS_SCENE_ID
-
-
-def test_changing_the_bundle_format_renames_the_scene(monkeypatch):
-    def scene_id() -> str:
-        return compute_scene_id("g", ["chirps_monthly"], None, [RAIN], {})
-
-    current = scene_id()
-    monkeypatch.setattr("soe.scene_request.VERSION", "next-format")
-
-    assert scene_id() != current
-
-
-def test_changing_the_generator_renames_the_scene(monkeypatch):
-    def scene_id() -> str:
-        return compute_scene_id("g", ["chirps_monthly"], None, [RAIN], {})
-
-    current = scene_id()
-    monkeypatch.setattr("soe.scene_request.__version__", "next-generator")
-
-    assert scene_id() != current
-
-
-def test_changing_the_terrain_tiles_url_renames_the_scene(monkeypatch):
-    def scene_id() -> str:
-        terrain = make_registry(SyntheticSource())["terrain"]
-        return compute_scene_id("g", ["terrain"], None, [terrain], revisions={})
-
-    hosted = scene_id()
-
-    monkeypatch.setenv("SOE_TERRAIN_TILES", "../../terrain/v1/{z}/{x}/{y}.webp")
-
-    assert scene_id() != hosted
-
-
-def test_synthetic_and_real_terrain_scenes_get_different_ids():
-    terrain = ["terrain"]
-
-    def scene_id(registry: Registry) -> str:
-        return compute_scene_id("g", terrain, None, [registry["terrain"]], revisions={})
-
-    synthetic = make_registry(SyntheticSource())
-    real = make_registry(RealSource())
-
-    assert scene_id(synthetic) != scene_id(real)
 
 
 def test_check_period_accepts_the_source_range_and_rejects_bad_ranges():
@@ -253,19 +167,17 @@ def test_period_outside_a_dataset_is_refused_before_any_read(db_path):
     assert source.reads == 0
 
 
-def test_same_period_gives_the_same_scene_id():
-    terrain = make_registry(SyntheticSource())["terrain"]
-    months = request_range("2015-01", "2015-12", "P1M")
-    year = request_range("2015", "2015", "P1Y")
+def test_same_period_gives_the_same_scene_id(db_path):
+    registry = make_registry(SyntheticSource())
 
-    def scene_id(period: tuple[str, str]) -> str:
-        return compute_scene_id("g", ["chirps_monthly"], period, [terrain], {})
+    def scene_id(**period: str) -> str:
+        return prepare_scene(db_path, registry, request_body(**period)).scene_id
 
-    assert scene_id(months) == scene_id(year)
-    assert scene_id(months) != scene_id(request_range("2015-01", "2015-11", "P1M"))
+    assert scene_id(start="2015-01", end="2015-06") == scene_id(start="2015-01", end="2015-06")
+    assert scene_id(start="2015-01", end="2015-06") != scene_id(start="2015-01", end="2015-05")
 
 
-def test_revision_is_asked_with_every_step_of_the_range(db_path, revision_source):
+def test_revision_is_asked_with_every_step_of_the_year(db_path, revision_source):
     class Recording(type(RAIN)):
         asked: list[str]
 
@@ -279,7 +191,7 @@ def test_revision_is_asked_with_every_step_of_the_range(db_path, revision_source
 
     prepare_scene(db_path, registry, request_body(end="2015-03"))
 
-    assert registry["chirps_monthly"].asked == ["2015-01-01", "2015-02-01", "2015-03-01"]
+    assert registry["chirps_monthly"].asked == [f"2015-{month:02d}-01" for month in range(1, 13)]
 
 
 def test_local_source_revision_is_not_cached(db_path):
@@ -413,44 +325,26 @@ def test_mixed_scene_does_not_reuse_a_revision_stored_for_other_http_months(
 
 
 def test_a_revision_stored_before_the_local_part_existed_is_not_reused(db_path, revision_source):
-    db.set_revision(db_path, "chirps_monthly", "2015-01-01/2015-06-01", "old combined digest")
+    db.set_revision(db_path, "chirps_monthly", "2015-01-01/2015-12-01", "old combined digest")
 
     registry = make_registry(revision_source)
 
     prepare_scene(db_path, registry, request_body())
 
     assert revision_source.revision_calls == 1
-    assert db.get_revision(db_path, "chirps_monthly:remote", "2015-01-01/2015-06-01")[0] == "first"
+    assert db.get_revision(db_path, "chirps_monthly:remote", "2015-01-01/2015-12-01")[0] == "first"
 
 
-def test_scene_id_changes_when_only_the_fallback_source_version_changes():
-    registry = make_registry(SyntheticSource())
-    rain = registry["chirps_monthly"]
-    newer_source = {**rain.fallback.source, "version": "ERA5 (newer release)"}
-    newer = replace(rain, fallback=rain.fallback._replace(source=newer_source))
-
-    def scene_id(dataset: SeriesDataset) -> str:
-        return compute_scene_id(
-            "g",
-            ["chirps_monthly"],
-            ("2015-01-01", "2015-02-01"),
-            [dataset],
-            {"chirps_monthly": ("remote", "local")},
-        )
-
-    assert scene_id(newer) != scene_id(rain)
-
-
-def test_request_keeps_the_local_revisions_its_id_was_made_from(db_path):
+def test_request_keeps_the_revisions_of_each_year_its_id_was_made_from(db_path):
     registry = make_registry(SyntheticSource())
 
     prepared = prepare_scene(db_path, registry, request_body())
 
     rain = registry["chirps_monthly"]
-    steps = rain.steps("2015-01-01", "2015-07-01")
+    year = rain.steps("2015-01-01", "2016-01-01")
 
-    assert json.loads(prepared.request_json)["local_revisions"] == {
-        "chirps_monthly": rain.local_revision(steps)
+    assert json.loads(prepared.request_json)["revisions"] == {
+        "chirps_monthly:2015": [rain.remote_revision(year), rain.local_revision(year)]
     }
 
 
@@ -577,3 +471,43 @@ def test_queued_scene_is_refused_when_the_clip_method_changed_while_it_waited(
 
     with pytest.raises(AreaError, match="request the scene again"):
         resolve_area(db_path, spec)
+
+
+def test_area_outside_a_layers_coverage_is_refused_before_any_read(db_path):
+    arctic = {"type": "polygon", "geometry": mapping(box(36, 70, 38, 72))}
+    source = SyntheticSource()
+
+    with pytest.raises(AreaError, match="outside Rainfall coverage"):
+        prepare_scene(db_path, make_registry(source), request_body(area=arctic))
+
+    assert source.reads == 0
+
+
+def test_drawn_area_that_is_too_small_is_refused_before_any_read(db_path):
+    tiny = {"type": "polygon", "geometry": mapping(box(36.8, -1.1, 36.9, -1.0))}
+    source = SyntheticSource()
+
+    with pytest.raises(AreaError, match="too small"):
+        prepare_scene(db_path, make_registry(source), request_body(area=tiny))
+
+    assert source.reads == 0
+
+
+def test_area_too_large_for_one_year_of_a_layer_is_refused_before_any_read(db_path, monkeypatch):
+    monkeypatch.setattr("soe.plan.MAX_YEAR_BYTES", 1)
+    source = SyntheticSource()
+
+    with pytest.raises(AreaError, match="too large even at"):
+        prepare_scene(db_path, make_registry(source), request_body())
+
+    assert source.reads == 0
+
+
+def test_static_layer_over_the_size_budget_is_refused_before_any_read(db_path, monkeypatch):
+    monkeypatch.setattr("soe.plan.MAX_OUTPUT_BYTES", 10)
+    source = SyntheticSource()
+
+    with pytest.raises(AreaError, match="alone exceeds the size budget"):
+        prepare_scene(db_path, make_registry(source), request_body(layers=["esa_worldcover"]))
+
+    assert source.reads == 0

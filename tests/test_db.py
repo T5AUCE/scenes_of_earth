@@ -9,7 +9,7 @@ from shapely.geometry import box, mapping
 
 from soe import db, land
 from soe.areas import Area
-from soe.scene_request import ID_CHARS
+from soe.piece_ids import ID_CHARS
 from tests.helpers import boundary_row
 
 OLD_SCENES_TABLE = """
@@ -1311,3 +1311,69 @@ def test_same_named_counties_without_children_do_not_use_up_the_parent_cap(tmp_p
         f"{state}-town" for state in states[-2:]
     ]
     assert db.search_page(path, "Washington County", "adm3").total == 2
+
+
+def test_recorded_pieces_keep_their_creation_time_and_pin_when_recorded_again(tmp_path):
+    path = str(tmp_path / "soe.db")
+    db.init(path)
+    db.record_scene_pieces(path, "a" * ID_CHARS, [("p1", "static", 10), ("p2", "chunk", 20)])
+    db.set_scene_pieces_pinned(path, "a" * ID_CHARS, True)
+    with db.connect(path) as connection:
+        created = connection.execute("SELECT created FROM pieces WHERE id = 'p1'").fetchone()[0]
+
+    db.record_scene_pieces(path, "b" * ID_CHARS, [("p1", "static", 10), ("p3", "area", 5)])
+
+    with db.connect(path) as connection:
+        rows = {row["id"]: row for row in connection.execute("SELECT * FROM pieces")}
+    assert set(rows) == {"p1", "p2", "p3"}
+    assert rows["p1"]["created"] == created and rows["p1"]["pinned"] == 1
+    assert rows["p3"]["pinned"] == 0
+
+
+def test_unused_pieces_exclude_pinned_and_recently_used_ones(tmp_path):
+    path = str(tmp_path / "soe.db")
+    db.init(path)
+    db.record_scene_pieces(path, "a" * ID_CHARS, [("old", "static", 1), ("pinned", "static", 1)])
+    db.record_scene_pieces(path, "b" * ID_CHARS, [("fresh", "static", 1)])
+    db.set_scene_pieces_pinned(path, "a" * ID_CHARS, False)
+    with db.connect(path) as connection:
+        connection.execute("UPDATE pieces SET last_used = '2020-01-01T00:00:00+00:00'")
+        connection.execute("UPDATE pieces SET pinned = 1 WHERE id = 'pinned'")
+        connection.execute(
+            "UPDATE pieces SET last_used = '2030-01-01T00:00:00+00:00' WHERE id = 'fresh'"
+        )
+
+    assert db.unused_piece_ids(path, "2025-01-01T00:00:00+00:00") == ["old"]
+
+
+def test_pieces_of_queued_and_running_scenes_are_not_unused(tmp_path):
+    path = str(tmp_path / "soe.db")
+    db.init(path)
+    for scene_id, status in (("a", "queued"), ("b", "running"), ("c", "done"), ("d", "failed")):
+        scene_id *= ID_CHARS
+        db.submit(path, scene_id, "{}", False, 10)
+        db.update_scene(path, scene_id, status=status)
+        db.record_scene_pieces(path, scene_id, [(f"piece-{status}", "static", 1)])
+    with db.connect(path) as connection:
+        connection.execute("UPDATE pieces SET last_used = '2020-01-01T00:00:00+00:00'")
+
+    assert db.unused_piece_ids(path, "2025-01-01T00:00:00+00:00") == ["piece-done", "piece-failed"]
+
+
+def test_forgetting_pieces_names_the_scenes_made_of_them_and_drops_their_links(tmp_path):
+    path = str(tmp_path / "soe.db")
+    db.init(path)
+    db.record_scene_pieces(path, "a" * ID_CHARS, [("p1", "static", 1), ("p2", "chunk", 1)])
+    db.record_scene_pieces(path, "b" * ID_CHARS, [("p2", "chunk", 1), ("p3", "area", 1)])
+
+    scene_ids = db.forget_pieces(path, ["p1"])
+
+    assert scene_ids == ["a" * ID_CHARS]
+    with db.connect(path) as connection:
+        links = connection.execute("SELECT scene_id, piece_id FROM scene_pieces").fetchall()
+        pieces = {row["id"] for row in connection.execute("SELECT id FROM pieces")}
+    assert [(row["scene_id"], row["piece_id"]) for row in links] == [
+        ("b" * ID_CHARS, "p2"),
+        ("b" * ID_CHARS, "p3"),
+    ]
+    assert pieces == {"p2", "p3"}

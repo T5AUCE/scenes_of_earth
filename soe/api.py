@@ -33,8 +33,9 @@ from . import __version__, db
 from .areas import AreaError, display_preview
 from .bundle import JsonObject
 from .jobs import SceneJobs
+from .piece_ids import ID_CHARS
 from .sample_areas import seed_sample_areas
-from .scene_request import ID_CHARS, default_layers, request_bounds
+from .scene_request import default_layers, request_bounds
 from .sources import (
     DEFAULT_CUBES_DIR,
     REQUEST_STEP,
@@ -199,6 +200,9 @@ def create_app(
         row = db.get_scene(db_path, scene_id) if ID_RE.fullmatch(scene_id) else None
         if row is None:
             raise HTTPException(404, "unknown scene")
+
+        if row["status"] == "done":
+            db.touch_scene_pieces(db_path, scene_id)
 
         return scene_out(row)
 
@@ -413,7 +417,15 @@ async def read_body(request: Request) -> bytes:
 
 
 class ApiGzipMiddleware(GZipMiddleware):
-    """GZip for the JSON API; bundle files skip compression so range downloads stay exact."""
+    """Compress API responses and the two large bundle JSON files.
+
+    scene.json and area.geojson shrink by about three quarters when compressed, so they
+    are served with gzip when the client accepts it and the body passes the minimum size.
+    Every other bundle file stays uncompressed so Zarr byte ranges remain exact, and any
+    bundle request with a Range header stays uncompressed for the same reason. The release
+    keeps bundles on R2 behind a VPS, so the R2 upload must store and serve scene.json and
+    area.geojson compressed while keeping their JSON content type.
+    """
 
     def __init__(self, app: ASGIApp, bundles_path: str, minimum_size: int) -> None:
         super().__init__(app, minimum_size=minimum_size)
@@ -421,11 +433,22 @@ class ApiGzipMiddleware(GZipMiddleware):
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
-        if path == self.bundles_path or path.startswith(self.bundles_path + "/"):
+        if path != self.bundles_path and not path.startswith(self.bundles_path + "/"):
+            await super().__call__(scope, receive, send)
+            return
+
+        # Range reads need exact bytes, so they bypass compression even for the JSON files.
+        if not self._is_compressible_bundle(path) or self._has_range(scope):
             await self.app(scope, receive, send)
             return
 
         await super().__call__(scope, receive, send)
+
+    def _is_compressible_bundle(self, path: str) -> bool:
+        return path.endswith(("/scene.json", "/area.geojson"))
+
+    def _has_range(self, scope: Scope) -> bool:
+        return any(name.lower() == b"range" for name, _value in scope.get("headers", []))
 
 
 class SceneFiles(StaticFiles):

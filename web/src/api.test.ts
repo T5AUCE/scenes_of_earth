@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BUILD_REQUEST_TIMEOUT_MS, isSceneId, loadScene, searchAreas, searchUrl } from "./api.ts";
+import {
+  BUILD_REQUEST_TIMEOUT_MS,
+  getSceneStatus,
+  isSceneId,
+  loadAreaFeature,
+  loadScene,
+  searchAreas,
+  searchUrl,
+} from "./api.ts";
+import { mergingStore } from "./merging-store.ts";
 import type { AreaHit } from "./types.ts";
 
 const REVISION_LOOKUP_TIMEOUT_MS = 15 * 1000; // REVISION_TIMEOUT_SECS in soe/sources.py.
@@ -176,3 +185,211 @@ test("loadScene accepts format 0.9 and rejects format 0.8", async (context) => {
 
   await assert.rejects(loadScene("/scenes/example/scene.json"), /format 0\.8/);
 });
+
+test("a failed geometry fetch warns once with the request details", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("Failed to fetch");
+  });
+
+  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /Failed to fetch/);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 1);
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.url, "/scenes/example/area.geojson");
+  assert.equal(detail.phase, "area.geojson");
+  assert.equal(typeof detail.elapsedMs, "number");
+  assert.match(detail.error, /Failed to fetch/);
+  assert.ok(!("status" in detail));
+});
+
+test("a failed status warns once with the HTTP status", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () =>
+    Response.json({ detail: "boom" }, { status: 500 }),
+  );
+
+  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /boom/);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 1);
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.url, "/scenes/example/area.geojson");
+  assert.equal(detail.phase, "area.geojson");
+  assert.equal(detail.status, 500);
+  assert.match(detail.error, /boom/);
+});
+
+test("a missing area stays quiet without a warning", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () =>
+    Response.json({ detail: "no such area" }, { status: 404 }),
+  );
+
+  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /no such area/);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 0);
+});
+
+test("a pending build stays quiet without a warning", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () =>
+    Response.json({ detail: "queued" }, { status: 503 }),
+  );
+
+  await assert.rejects(getSceneStatus("0123456789abcdef0123"), /queued/);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 0);
+});
+
+test("a timed-out fetch warns with a timeout label", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () => {
+    throw new DOMException("The operation timed out.", "TimeoutError");
+  });
+
+  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /timed out/);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 1);
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.timeout, true);
+  assert.match(detail.error, /TimeoutError/);
+});
+
+test("an unreadable body warns once without a status", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () => new Response("not json", { status: 200 }));
+
+  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"));
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 1);
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.ok(!("status" in detail));
+  assert.ok(!("timeout" in detail));
+});
+
+test("a failed covering zarr read warns once for the group", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+
+  const store = mergingStore({
+    async get() {
+      return undefined;
+    },
+    async getRange() {
+      throw new Error("connection reset");
+    },
+  });
+  const asked = [0, 4].map((offset) =>
+    store.getRange!("/a", { offset, length: 4 }).then(
+      () => "ok",
+      () => "failed",
+    ),
+  );
+  context.mock.timers.tick(1);
+
+  assert.deepEqual(await Promise.all(asked), ["failed", "failed"]);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 1);
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.url, "/a");
+  assert.equal(detail.phase, "zarr range");
+  assert.equal(typeof detail.elapsedMs, "number");
+  assert.match(detail.error, /connection reset/);
+});
+
+test("a cancelled zarr metadata read stays quiet", async (context) => {
+  context.mock.method(console, "warn", () => {});
+
+  const store = mergingStore({
+    async get() {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+    async getRange() {
+      return undefined;
+    },
+  });
+
+  await assert.rejects(store.get("/a"));
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 0);
+});
+
+test("a cancelled covering zarr read stays quiet", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+
+  const store = mergingStore({
+    async get() {
+      return undefined;
+    },
+    async getRange() {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+  });
+  const asked = [0, 4].map((offset) =>
+    store.getRange!("/a", { offset, length: 4 }).then(
+      () => "ok",
+      () => "failed",
+    ),
+  );
+  context.mock.timers.tick(1);
+
+  assert.deepEqual(await Promise.all(asked), ["failed", "failed"]);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 0);
+});
+
+test("a cancelled zarr suffix read stays quiet", async (context) => {
+  context.mock.method(console, "warn", () => {});
+
+  const store = mergingStore({
+    async get() {
+      return undefined;
+    },
+    async getRange() {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+  });
+
+  await assert.rejects(store.getRange!("/a", { suffixLength: 10 }));
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 0);
+});
+
+interface WarnDetail {
+  url: string;
+  phase: string;
+  elapsedMs: number;
+  error: string;
+  status?: number;
+  timeout?: boolean;
+}
+
+interface WarnMock {
+  mock: { callCount(): number; calls: { arguments: unknown[] }[] };
+}

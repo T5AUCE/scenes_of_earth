@@ -6,6 +6,7 @@ from .areas import Area
 # Existing importers must keep using bundle.validate and its contract names.
 from .bundle_validation import (
     COLOUR_PATTERN,
+    MANIFEST_VERSION,
     MASK_RULE,
     MIN_STOPS,
     STYLE_KINDS,
@@ -17,9 +18,17 @@ from .land import border_min_zoom
 from .plan import LayerPlan, Plan
 from .sources import REQUEST_STEP, SOURCE_ROLE, SOURCES, STOP_COUNT, Dataset
 
-__all__ = ["COLOUR_PATTERN", "MIN_STOPS", "STOP_COUNT", "STYLE_KINDS", "validate"]
+__all__ = [
+    "COLOUR_PATTERN",
+    "MANIFEST_VERSION",
+    "MIN_STOPS",
+    "STOP_COUNT",
+    "STYLE_KINDS",
+    "validate",
+]
 
 VERSION = "1.0"
+MANIFEST_FILE = "scene.v2.json"  # beside scene.json until the viewer reads manifests
 
 BOUNDARY_SOURCE_FIELDS = ("licence_url", "attribution", "citation", "modified")
 LAND_SOURCE = "osm_land"  # key in SOURCES of the land polygons that cut areas are made from
@@ -37,7 +46,7 @@ def make(
     info: dict[str, JsonObject],
 ) -> JsonObject:
     """Assemble scene.json from the plan, dataset metadata and per-layer build results."""
-    boundary = _boundary_block(area) if area.named else None
+    boundary = boundary_block(area) if area.named else None
     static_layers_first = sorted(datasets, key=lambda dataset: dataset.time_varying)
 
     layer_blocks = [
@@ -46,7 +55,7 @@ def make(
     ]
 
     boundary_source = SOURCES[area.boundary["source"]] if area.named else None
-    land_source = _land_block(area) if area.land_version else None
+    land_source = land_block(area) if area.land_version else None
     synthetic = any(dataset.synthetic for dataset in datasets)
     layer_notices = [
         note
@@ -66,7 +75,7 @@ def make(
             "bbox": plan.bbox,
             "geometry_href": "area.geojson",
             "clipped_to_coverage": plan.clipped,
-            **_land_fields(area, land_source),
+            **land_fields(area, land_source),
         },
         "period": _period_block(plan),
         "layers": layer_blocks,
@@ -88,12 +97,12 @@ def _period_block(plan: Plan) -> JsonObject | None:
     return {"start": start, "end": end, "step": REQUEST_STEP}
 
 
-def _land_block(area: Area) -> JsonObject:
+def land_block(area: Area) -> JsonObject:
     """The land polygon source with the version that the area was cut to."""
     return {**SOURCES[LAND_SOURCE], "version": area.land_version}
 
 
-def _land_fields(area: Area, land_source: JsonObject | None) -> JsonObject:
+def land_fields(area: Area, land_source: JsonObject | None) -> JsonObject:
     """The area fields of a scene cut to land, with the border level and its basemap switch zoom."""
     if land_source is None:
         return {}
@@ -102,7 +111,7 @@ def _land_fields(area: Area, land_source: JsonObject | None) -> JsonObject:
     return {"border_level": level, "border_min_zoom": border_min_zoom(level), "land": land_source}
 
 
-def _boundary_block(area: Area) -> JsonObject:
+def boundary_block(area: Area) -> JsonObject:
     row = area.boundary
     source = SOURCES[row["source"]]
     block = {
@@ -154,7 +163,7 @@ def _layer_block(dataset: Dataset, layer_plan: LayerPlan, result: JsonObject) ->
             "cells_inside": layer_plan.cells_inside,
         },
         "time": None,
-        "arrays": _array_blocks(dataset, result),
+        "arrays": array_blocks(dataset, result),
     }
 
     fallback_sources = sources[1:]
@@ -191,7 +200,7 @@ def _layer_block(dataset: Dataset, layer_plan: LayerPlan, result: JsonObject) ->
     return layer
 
 
-def _array_blocks(dataset: Dataset, result: JsonObject) -> dict[str, JsonObject]:
+def array_blocks(dataset: Dataset, result: JsonObject) -> dict[str, JsonObject]:
     roles = dict(dataset.roles)
     if result.get("fallback_used"):
         roles[SOURCE_ROLE.name] = SOURCE_ROLE
