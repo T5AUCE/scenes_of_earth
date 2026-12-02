@@ -1,4 +1,4 @@
-"""Test offline how drawn shapes are validated, unwrapped across 180 degrees and planned."""
+"""Test offline how drawn shapes are validated, unwrapped across 180 degrees, and planned."""
 
 from dataclasses import replace
 

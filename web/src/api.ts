@@ -1,4 +1,5 @@
 /** Call the backend API and resolve bundle files from each scene's own URL so hosting can move. */
+import { READ_ATTEMPTS, waitBeforeRetry } from "./read-retry";
 import type {
   AreaFeature,
   AreaHit,
@@ -10,7 +11,7 @@ import type {
 } from "./types";
 
 const SCENE_VERSION = "2.0";
-const SCENE_ID_CHARS = 20; // Must match ID_CHARS in soe/scene_request.py.
+const SCENE_ID_CHARS = 20; // Must match ID_CHARS in soe/piece_ids.py.
 const SCENE_ID_PATTERN = new RegExp(`^[0-9a-f]{${SCENE_ID_CHARS}}$`);
 
 const REQUEST_TIMEOUT_MS = 10 * 1000;
@@ -84,7 +85,7 @@ export const postScene = (body: SceneRequest) =>
 
 /**
  * Loads a scene's manifest from its bundle URL. Hrefs resolve against the manifest URL so the
- * same code works for /scenes/ now and R2 later.
+ * same code works for local files and external hosting.
  */
 export async function loadScene(bundleUrl: string): Promise<Scene> {
   const base = new URL(bundleUrl, location.href);
@@ -114,7 +115,7 @@ function resolveTileUrl(template: string, base: URL) {
   return new URL(template, base).href.replace(/%7B([zxy])%7D/gi, "{$1}");
 }
 
-// Relative URLs only. Bundle files must be read via the scene's bundle_url, not a hard-coded path.
+// Bundle files resolve through the scene's bundle_url so their hosting can move independently.
 async function request<T>(
   url: string,
   init?: RequestInit,
@@ -122,27 +123,53 @@ async function request<T>(
 ): Promise<T> {
   const startedMs = performance.now();
   const phase = phaseForUrl(url);
+  const attempts = (init?.method ?? "GET") === "GET" ? READ_ATTEMPTS : 1;
 
-  let response: Response;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await requestOnce<T>(url, init, timeoutMs);
+    } catch (error) {
+      if (attempt >= attempts || !isRetryableReadError(error)) {
+        logFailedRead(url, phase, startedMs, error, attempt);
+        throw error;
+      }
+    }
+
+    await waitBeforeRetry(attempt, init?.signal);
+  }
+}
+
+async function requestOnce<T>(url: string, init: RequestInit | undefined, timeoutMs: number) {
+  const controller = new AbortController();
+  const callerSignal = init?.signal;
+  const timeout = setTimeout(() => controller.abort(timeoutError()), timeoutMs);
+  const forwardAbort = () => controller.abort(callerSignal?.reason);
+
+  if (callerSignal?.aborted) controller.abort(callerSignal.reason);
+  else callerSignal?.addEventListener("abort", forwardAbort, { once: true });
+
   try {
-    response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-  } catch (error) {
-    logFailedRead(url, phase, startedMs, error);
-    throw error;
-  }
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) throw await apiErrorFrom(response);
 
-  if (!response.ok) {
-    const failure = await apiErrorFrom(response);
-    logFailedRead(url, phase, startedMs, failure, failure.status);
-    throw failure;
+    return (await response.json()) as T;
+  } finally {
+    clearTimeout(timeout);
+    callerSignal?.removeEventListener("abort", forwardAbort);
   }
+}
 
-  try {
-    return await response.json();
-  } catch (error) {
-    logFailedRead(url, phase, startedMs, error);
-    throw error;
-  }
+function isRetryableReadError(error: unknown) {
+  if (error instanceof ApiError) return error.status >= 500 && error.status !== 503;
+
+  // fetch reports transport failures as TypeError, and a stalled request ends in this module's own
+  // TimeoutError; other errors will not improve, and a caller's abort is never retried.
+  const name = (error as Error)?.name;
+  return name === "TypeError" || name === "NetworkError" || name === "TimeoutError";
+}
+
+function timeoutError() {
+  return new DOMException("The operation timed out.", "TimeoutError");
 }
 
 // The log names the bundle file so the next failure trace shows which request failed.
@@ -157,12 +184,13 @@ function logFailedRead(
   phase: string,
   startedMs: number,
   error: unknown,
-  status?: number,
+  attempts: number,
 ) {
   const failure = error as Error;
   // Cancellation follows a newer request, so it never counts as a failed read.
   if (failure?.name === "AbortError") return;
 
+  const status = failure instanceof ApiError ? failure.status : undefined;
   // Missing areas and pending builds are normal answers, so only real server failures warn.
   if (status !== undefined && (status < 500 || status === 503)) return;
 
@@ -170,23 +198,13 @@ function logFailedRead(
   const message = `${failure?.name ?? "Error"}: ${failure?.message ?? String(error)}`;
   const timedOut = failure?.name === "TimeoutError";
 
-  if (status === undefined) {
-    console.warn("Request failed", {
-      url,
-      phase,
-      elapsedMs,
-      error: message,
-      ...(timedOut ? { timeout: true } : {}),
-    });
-    return;
-  }
-
   console.warn("Request failed", {
     url,
     phase,
     elapsedMs,
     error: message,
-    status,
+    ...(status === undefined ? {} : { status }),
+    attempts,
     ...(timedOut ? { timeout: true } : {}),
   });
 }

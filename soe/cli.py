@@ -5,8 +5,8 @@ names for its administrative levels. It also backfills the stored display previe
 digests of boundaries imported before them, and rebuilds the area search tokens and country
 coverage of databases imported before those. It imports the OpenStreetMap land polygons that
 areas are cut to. It rebuilds the Copernicus terrain
-tile indexes and the ESA WorldCover tile index. It also ingests ERA5-Land, ERA5 and CHIRPS
-monthly cubes, the lithology map and the rock-age map into local folders. Run
+tile indexes and the ESA WorldCover tile index. It also ingests ERA5-Land, ERA5, and CHIRPS
+monthly cubes, the lithology map, and the rock-age map into local folders. Run
 `python -m soe.cli --help` to see the commands and their options.
 """
 
@@ -137,6 +137,10 @@ def main(argv: list[str] | None = None) -> None:
 
         return
 
+    _import_boundaries(args, parser)
+
+
+def _import_boundaries(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if not (
         args.overture or args.overture_levels or args.overture_cities or args.ucdb or args.meta
     ):
@@ -173,7 +177,13 @@ def main(argv: list[str] | None = None) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="soe")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    _add_boundary_parsers(subparsers)
+    _add_data_parsers(subparsers)
 
+    return parser
+
+
+def _add_boundary_parsers(subparsers: argparse._SubParsersAction) -> None:
     import_parser = subparsers.add_parser(
         "import-boundaries",
         help="load Overture divisions, GHSL UCDB urban areas, and gbOpen level names into SQLite",
@@ -216,6 +226,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     land_parser.add_argument("--db", default=os.environ.get("SOE_DB", "./data/soe.db"))
 
+
+def _add_data_parsers(subparsers: argparse._SubParsersAction) -> None:
     subparsers.add_parser(
         "terrain-index",
         help="rebuild the GLO-30 and GLO-90 tile bitmaps in soe/data (downloads 2 MB)",
@@ -312,8 +324,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("SOE_CUBES_DIR", DEFAULT_CUBES_DIR),
         help="folder of the cubes (default: SOE_CUBES_DIR or ./data/cubes)",
     )
-
-    return parser
 
 
 def rebuild_search_names(db_path: Path | str) -> int:

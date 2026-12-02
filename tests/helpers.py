@@ -1,8 +1,9 @@
-"""Shared test shapes, synthetic datasets, boundary rows and plan and build shortcuts."""
+"""Share test data and helpers for planning, building, and reading scenes."""
 
 import json
 import math
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,10 +27,12 @@ from soe.scene_pieces import build_pieces
 from soe.scene_request import chunk_revisions, id_bbox
 from soe.sources import (
     CHIRPS_CUBE,
+    Bbox,
     CellWindow,
     CubeSpec,
     Dataset,
     Grid,
+    SeriesDataset,
     SyntheticSource,
     make_registry,
     request_range,
@@ -180,20 +183,21 @@ def build_nairobi(
     return read_manifest(scene_dir), SceneArrays(scene_dir)
 
 
-class JoinedArray:
-    """Values joined from several pieces, with the attributes of the first piece's array."""
+class SceneArrays:
+    """The arrays of a built scene by 'layer/array', as one store over its pieces.
 
-    def __init__(self, first: zarr.Array, values: np.ndarray) -> None:
-        self._first = first
-        self._values = values
-        self.shape = values.shape
-        self.dtype = values.dtype
+    A series array joins the requested steps of its chunks, and the source codes and gaps of the
+    chunks are merged. Every other array is read from the layer's piece.
+    """
 
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._first, name)
+    def __init__(self, scene_dir: Path) -> None:
+        self._scene_dir = scene_dir
+        self._layers = {layer["id"]: layer for layer in read_manifest(scene_dir)["layers"]}
 
-    def __getitem__(self, key: object) -> np.ndarray:
-        return self._values[key]
+    def __getitem__(self, path: str) -> "zarr.Array | JoinedArray | LayerArrays":
+        layer_id, _, name = path.partition("/")
+        layer = LayerArrays(self._scene_dir, self._layers[layer_id])
+        return layer[name] if name else layer
 
 
 class LayerArrays:
@@ -233,21 +237,20 @@ class LayerArrays:
         return JoinedArray(parts[0], np.bitwise_or.reduce([part[...] for part in parts]))
 
 
-class SceneArrays:
-    """The arrays of a built scene by 'layer/array', as one store over its pieces.
+class JoinedArray:
+    """Values joined from several pieces, with the attributes of the first piece's array."""
 
-    A series array joins the requested steps of its chunks, and the source codes and gaps of the
-    chunks are merged. Every other array is read from the layer's piece.
-    """
+    def __init__(self, first: zarr.Array, values: np.ndarray) -> None:
+        self._first = first
+        self._values = values
+        self.shape = values.shape
+        self.dtype = values.dtype
 
-    def __init__(self, scene_dir: Path) -> None:
-        self._scene_dir = scene_dir
-        self._layers = {layer["id"]: layer for layer in read_manifest(scene_dir)["layers"]}
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._first, name)
 
-    def __getitem__(self, path: str) -> "zarr.Array | JoinedArray | LayerArrays":
-        layer_id, _, name = path.partition("/")
-        layer = LayerArrays(self._scene_dir, self._layers[layer_id])
-        return layer[name] if name else layer
+    def __getitem__(self, key: object) -> np.ndarray:
+        return self._values[key]
 
 
 def _open_layer(scene_dir: Path, href: str, layer_id: str) -> zarr.Group:
@@ -295,6 +298,32 @@ class ReingestedSource(SyntheticSource):
             self.reingest()
 
         return values
+
+
+class EmptyFallbackSource(SyntheticSource):
+    """Keep main-source gaps unfilled by returning no values from fallback cubes."""
+
+    def read_cube(self, spec: CubeSpec, month: str, window: CellWindow) -> np.ndarray:
+        return np.full((window[3], window[2]), np.nan, "float32")
+
+
+def rain_with_gaps(
+    gaps_in: Callable[[str], list[tuple[int, int]]], backend: SyntheticSource | None = None
+) -> SeriesDataset:
+    """Return 10 mm rainfall except at the row-column pairs listed by `gaps_in(step)`."""
+
+    class GappyRain(type(RAIN)):
+        def read_step(self, step: str, bbox: Bbox, factor: int = 1) -> np.ndarray:
+            res = self.grid.res * factor
+            raster = np.full(
+                (round((bbox[3] - bbox[1]) / res), round((bbox[2] - bbox[0]) / res)), 10, "float32"
+            )
+            for row, column in gaps_in(step):
+                raster[row, column] = np.nan
+
+            return raster
+
+    return GappyRain(**{**vars(RAIN), "backend": backend or SyntheticSource()})
 
 
 def harmonic_island(

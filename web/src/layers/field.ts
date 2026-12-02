@@ -619,7 +619,7 @@ class FieldView implements LayerView {
   }
 
   /**
-   * Warm the opening time on the map context so the flight never pays for it.
+   * Prepare the opening time on the map context so the flight never pays for it.
    * Playback keeps using prepare, so this never changes its contract.
    */
   async prepareEntry(time: string | null, signal?: AbortSignal): Promise<void> {
@@ -657,7 +657,7 @@ class FieldView implements LayerView {
     colors: Uint8ClampedArray,
     stops: number[],
   ) {
-    // A held CPU image still needs its native upload, so warm the real sources instead of skipping.
+    // A held CPU image still needs its native upload, so the real sources must prepare too.
     if (this.fade.holds(step)) {
       for (const id of this.fadeIds) await warmHiddenRaster(this.context.map, id, signal);
       return;
@@ -839,7 +839,7 @@ class FieldView implements LayerView {
     }
   }
 
-  /** Paint one step through the shared sliced painter the entry warm-up uses. */
+  /** Paint one step through the shared sliced painter used to prepare scene entry. */
   private paintStepImage(values: Float32Array, signal?: AbortSignal): Promise<ImageData> {
     return paintColormapInSlices(values, this.table, this.colors, this.stops, signal).then(
       (rgba) => new ImageData(rgba, this.table.width, this.table.height),
@@ -916,7 +916,7 @@ function cancelError(): Error {
   return error;
 }
 
-/** Wait for the overlay to hold the warmed step, so the flight never traces mid-flight. */
+/** Wait for the overlay to hold the prepared step, so the flight never traces mid-flight. */
 function waitForIsolines(
   isolines: IsolineOverlay,
   step: number,

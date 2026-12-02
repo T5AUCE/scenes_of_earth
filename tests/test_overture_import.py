@@ -1,4 +1,4 @@
-"""Offline tests: Overture divisions become boundary rows, parts and combined areas."""
+"""Test offline how Overture divisions become boundary rows, parts, and combined areas."""
 
 import json
 import sqlite3

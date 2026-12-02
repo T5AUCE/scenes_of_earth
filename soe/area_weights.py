@@ -26,8 +26,8 @@ def area_weights(
     latitude. Cells outside the inside mask always weigh zero.
     """
     fractions = _coverage_fractions(geometry, transform, shape, mask)
-    latitudes = _row_centre_latitudes(transform, shape)
-    weights = fractions * latitudes
+    latitude_weights = _row_cosine_weights(transform, shape)
+    weights = fractions * latitude_weights
     # Mask wins over geometry, so the rendering ring never gains weight.
     weights[mask != _MASK_INSIDE] = 0.0
 
@@ -97,18 +97,9 @@ def _boundary_cells(
         if boundary.is_empty:
             return np.zeros(shape, dtype=bool)
 
-        # all_touched catches every grazed cell, so the rest need no exact test.
-        burned = rasterize(
-            [(mapping(boundary), 1)],
-            out_shape=shape,
-            transform=transform,
-            fill=0,
-            all_touched=True,
-            dtype="uint8",
-        )
-        return burned.astype(bool)
-
-    boundaries = _polygonal_boundaries(geometry)
+        boundaries = [boundary]
+    else:
+        boundaries = _polygonal_boundaries(geometry)
     if not boundaries:
         return np.zeros(shape, dtype=bool)
 
@@ -178,7 +169,7 @@ def _cell_boxes(transform: Affine, rows: np.ndarray, columns: np.ndarray) -> np.
     )
 
 
-def _row_centre_latitudes(transform: Affine, shape: tuple[int, int]) -> np.ndarray:
+def _row_cosine_weights(transform: Affine, shape: tuple[int, int]) -> np.ndarray:
     """Return cosine weights of shape (height, 1) for the row centre latitudes."""
     height = shape[0]
     centres = transform.f + (np.arange(height) + 0.5) * transform.e

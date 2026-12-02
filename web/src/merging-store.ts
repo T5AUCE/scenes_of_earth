@@ -1,6 +1,8 @@
 /** A Zarr store wrapper that merges the byte ranges of one shard asked for in the same tick. */
 import type * as zarr from "zarrita";
 
+import { READ_ATTEMPTS, waitBeforeRetry } from "./read-retry";
+
 const REQUEST_MAX_BYTES = 8 * 1024 * 1024;
 const REQUEST_GAP_BYTES = 64 * 1024; // chunks closer than this share one request
 
@@ -9,7 +11,7 @@ export const fetchStats = { requests: 0, bytes: 0 };
 
 type FetchOptions = Parameters<zarr.AsyncReadable["get"]>[1];
 
-/** A caller's byte range of a shard, settled with exactly those bytes. */
+/** A caller's byte range of a shard, completed with exactly those bytes. */
 interface WantedRange {
   offset: number;
   length: number;
@@ -48,15 +50,14 @@ export function mergingStore(
   return {
     async get(key, options) {
       const startedMs = performance.now();
-      try {
-        const bytes = await fetching.get(key, options);
-        noteFetch(bytes?.byteLength ?? 0);
-        return bytes;
-      } catch (error) {
-        noteFailedFetch();
-        logFailedStoreRead(baseUrl + key, "zarr metadata", startedMs, error);
-        throw error;
-      }
+      const bytes = await readWithRetries(
+        () => fetching.get(key, options),
+        options,
+        (error, attempts) =>
+          logFailedStoreRead(baseUrl + key, "zarr metadata", startedMs, error, attempts),
+      );
+      noteFetch(bytes?.byteLength ?? 0);
+      return bytes;
     },
     getRange(key, range, options) {
       if (!("offset" in range)) return fetchSuffix(getRange, key, range, options, baseUrl);
@@ -109,7 +110,12 @@ async function fetchGroup(
   const startedMs = performance.now();
 
   try {
-    const bytes = await getRange(key, { offset: group.start, length }, options);
+    const bytes = await readWithRetries(
+      () => getRange(key, { offset: group.start, length }, options),
+      options,
+      (error, attempts) =>
+        logFailedStoreRead(baseUrl + key, "zarr range", startedMs, error, attempts),
+    );
     noteFetch(bytes?.byteLength ?? 0);
     for (const range of group.wanted) {
       // A copy keeps the bytes aligned at the start of their own buffer for the codecs.
@@ -117,8 +123,6 @@ async function fetchGroup(
       range.resolve(bytes?.slice(from, from + range.length));
     }
   } catch (error) {
-    noteFailedFetch();
-    logFailedStoreRead(baseUrl + key, "zarr range", startedMs, error);
     group.wanted.forEach((range) => range.reject(error));
   }
 }
@@ -131,15 +135,53 @@ async function fetchSuffix(
   baseUrl: string,
 ): Promise<Uint8Array | undefined> {
   const startedMs = performance.now();
-  try {
-    const bytes = await getRange(key, range, options);
-    noteFetch(bytes?.byteLength ?? 0);
-    return bytes;
-  } catch (error) {
-    noteFailedFetch();
-    logFailedStoreRead(baseUrl + key, "zarr range", startedMs, error);
-    throw error;
+  const bytes = await readWithRetries(
+    () => getRange(key, range, options),
+    options,
+    (error, attempts) =>
+      logFailedStoreRead(baseUrl + key, "zarr range", startedMs, error, attempts),
+  );
+  noteFetch(bytes?.byteLength ?? 0);
+  return bytes;
+}
+
+async function readWithRetries<T>(
+  read: () => Promise<T>,
+  options: FetchOptions,
+  onFailure: (error: unknown, attempts: number) => void,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      noteFailedFetch();
+      if (attempt >= READ_ATTEMPTS || !isRetryableReadError(error)) {
+        onFailure(error, attempt);
+        throw error;
+      }
+    }
+
+    await waitBeforeRetry(attempt, options?.signal);
   }
+}
+
+function isRetryableReadError(error: unknown) {
+  const failure = error as Error & { status?: unknown };
+  const name = failure?.name;
+  if (name === "AbortError" || name === "TimeoutError") return false;
+
+  const status = readStatus(failure);
+  if (status !== undefined) return status >= 500 && status !== 503;
+
+  return name === "TypeError" || name === "NetworkError";
+}
+
+// FetchStore reports non-404 HTTP failures as a plain Error with the status in its message.
+function readStatus(failure: Error & { status?: unknown }) {
+  if (typeof failure?.status === "number") return failure.status;
+
+  const match = /^Unexpected response status (\d{3})\b/.exec(failure?.message ?? "");
+  return match ? Number(match[1]) : undefined;
 }
 
 /** Records one successful read with the bytes it returned. */
@@ -160,19 +202,27 @@ export function resetFetchStats(): void {
 }
 
 // Without a base URL the key alone is logged as the failing address.
-function logFailedStoreRead(key: string, phase: string, startedMs: number, error: unknown) {
+function logFailedStoreRead(
+  key: string,
+  phase: string,
+  startedMs: number,
+  error: unknown,
+  attempts: number,
+) {
   const failure = error as Error & { status?: unknown };
   // Cancellation follows a newer request, so it never counts as a failed read.
   if (failure?.name === "AbortError") return;
 
   const elapsedMs = Math.round(performance.now() - startedMs);
   const message = `${failure?.name ?? "Error"}: ${failure?.message ?? String(error)}`;
-  const status = typeof failure?.status === "number" ? failure.status : undefined;
+  const status = readStatus(failure);
 
-  if (status === undefined) {
-    console.warn("Zarr read failed", { url: key, phase, elapsedMs, error: message });
-    return;
-  }
-
-  console.warn("Zarr read failed", { url: key, phase, elapsedMs, error: message, status });
+  console.warn("Zarr read failed", {
+    url: key,
+    phase,
+    elapsedMs,
+    error: message,
+    ...(status === undefined ? {} : { status }),
+    attempts,
+  });
 }

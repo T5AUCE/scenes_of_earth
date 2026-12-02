@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 import zarr
 from rasterio.transform import Affine
-from shapely.geometry.base import BaseGeometry
 
 from .bundle import JsonObject
 from .geology_regional import CODE_MEANINGS, CODE_VALUES
@@ -26,7 +25,7 @@ from .terrain_cache import is_cached, read_cached
 from .zarr_encoding import COMPRESSION
 
 ProgressCallback = Callable[[float, str | None], None]  # build fraction done 0-1, stage text
-LayerProgress = Callable[[float, str], None]  # the same for one layer: its fraction done, stage
+LayerProgress = Callable[[float, str], None]  # fraction done and stage text for one layer
 
 
 MAX_WORKERS = 8
@@ -46,7 +45,7 @@ STATIC_CACHED_COST = 0.1  # a cache hit still costs the writing
 
 def layer_cost(dataset: StaticDataset, layer_plan: LayerPlan, cache_dir: Path) -> float:
     """Estimated work of writing a static layer, in the unit of STATIC_BLOCK_COST."""
-    read_geometry = _read_geometry(dataset, layer_plan)
+    read_geometry = dataset.read_geometry(layer_plan.bbox, layer_plan.geometry)
     if is_cached(dataset, layer_plan.bbox, layer_plan.res, cache_dir, read_geometry):
         return STATIC_CACHED_COST
 
@@ -84,7 +83,7 @@ def read_static_dataset(
     dataset: StaticDataset, layer_plan: LayerPlan, cache_dir: Path, progress: LayerProgress
 ) -> tuple[dict[str, np.ndarray], JsonObject]:
     """Return the cached static read with its validated summary result."""
-    read_geometry = _read_geometry(dataset, layer_plan)
+    read_geometry = dataset.read_geometry(layer_plan.bbox, layer_plan.geometry)
     block_count = dataset.block_count(layer_plan.bbox, read_geometry)
     blocks_read = 0
 
@@ -106,11 +105,6 @@ def read_static_dataset(
 
     result = dataset.summary(arrays, layer_plan.area_weights, transform, layer_plan.geometry)
     return arrays, result
-
-
-def _read_geometry(dataset: StaticDataset, layer_plan: LayerPlan) -> BaseGeometry | None:
-    """The outline to read by, so only the tiles the plan's tile cap counted are fetched."""
-    return dataset.read_geometry(layer_plan.bbox, layer_plan.geometry)
 
 
 def _kept_provenance(codes: np.ndarray, layer_plan: LayerPlan) -> np.ndarray:
@@ -186,16 +180,6 @@ def _fill_outside(data: np.ndarray, mask: np.ndarray, spec: Role) -> np.ndarray:
 
     valid = (mask != 0) & np.isfinite(data)
     return np.where(valid, data, spec.fill).astype(data.dtype)
-
-
-def role_attributes(spec: Role) -> JsonObject:
-    """The CF attributes of a role's array; the scale and offset are always set."""
-    labels = {"units": spec.units, "long_name": spec.long_name}
-    return {
-        **{key: value for key, value in labels.items() if value},
-        "scale_factor": spec.scale,
-        "add_offset": spec.offset,
-    }
 
 
 class Provenance:
@@ -341,6 +325,16 @@ def read_batch(
         return FilledStep(values, None)
 
     return FilledStep(values, np.stack([raster.filled for raster in rasters]))
+
+
+def role_attributes(spec: Role) -> JsonObject:
+    """The CF attributes of a role's array; the scale and offset are always set."""
+    labels = {"units": spec.units, "long_name": spec.long_name}
+    return {
+        **{key: value for key, value in labels.items() if value},
+        "scale_factor": spec.scale,
+        "add_offset": spec.offset,
+    }
 
 
 def write_array(

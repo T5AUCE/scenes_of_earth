@@ -1,4 +1,4 @@
-"""Licence and attribution text, copied into every bundle (see bundle.py)."""
+"""Supply licence and attribution text for copying into pieces and scene manifests."""
 
 SOURCES = {
     "chirps": {

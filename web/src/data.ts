@@ -3,7 +3,7 @@ import * as zarr from "zarrita";
 import { mergingStore } from "./merging-store";
 import type { ArrayDoc, ChunkDoc, LayerDoc } from "./types";
 
-/** An opened bundle store, as returned by openStore. */
+/** An opened piece store, as returned by openStore. */
 export type Store = Awaited<ReturnType<typeof openStore>>;
 
 type OpenedArray = Awaited<ReturnType<typeof openArray>>;
@@ -122,7 +122,8 @@ export function arrayDoc(layer: LayerDoc, role: string) {
 /** Applies scale factor and offset; fill values become NaN. */
 export function decode(raw: ArrayLike<number>, doc: Encoding) {
   const values = new Float32Array(raw.length);
-  decodeRange(raw, doc, values, 0, raw.length);
+  const end = raw.length;
+  for (let index = 0; index < end; index++) values[index] = decodeOne(raw[index], doc);
   return values;
 }
 
@@ -177,16 +178,6 @@ function cancelError(): Error {
   const error = new Error("Entry preparation was cancelled");
   error.name = "AbortError";
   return error;
-}
-
-function decodeRange(
-  raw: ArrayLike<number>,
-  doc: Encoding,
-  values: Float32Array,
-  start: number,
-  end: number,
-) {
-  for (let index = start; index < end; index++) values[index] = decodeOne(raw[index], doc);
 }
 
 function decodeOne(rawValue: number, doc: Encoding): number {

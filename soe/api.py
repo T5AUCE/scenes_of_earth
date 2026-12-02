@@ -1,7 +1,7 @@
-"""Serve boundary search, scene build jobs and static scene files through FastAPI.
+"""Serve boundary search, scene build jobs, and static scene files through FastAPI.
 
 Environment settings are SOE_DB, SOE_SCENES_DIR, SOE_PUBLIC_BASE, SOE_MAX_BUILDS,
-SOE_MAX_QUEUE, SOE_SYNTHETIC, SOE_LATEST, SOE_CUBES_DIR, SOE_LAND and SOE_TERRAIN_TILES.
+SOE_MAX_QUEUE, SOE_SYNTHETIC, SOE_LATEST, SOE_CUBES_DIR, SOE_LAND, and SOE_TERRAIN_TILES.
 SOE_LATEST applies only without the CHIRPS cube, and SOE_CUBES_DIR holds the ERA5 and CHIRPS cubes.
 SOE_LAND is the land polygon store that scene areas are cut to; a request is refused with 503 until
 it is imported, except for offline layers. SOE_TERRAIN_TILES defaults to hosted Mapterhorn tiles.
@@ -58,7 +58,7 @@ AREA_CACHE_CONTROL = f"public, max-age={AREA_MAX_AGE_SECS}, must-revalidate"
 
 GEOMETRY_CACHE_SIZE = 64
 GeometryKey = tuple[str, str | None, tuple[float, float, float, float]]
-# id, geometry digest and bbox, all cheap to read so hits skip the text.
+# The id, geometry digest, and bbox let cache hits skip reading the geometry text.
 _geometry_cache: OrderedDict[GeometryKey, JsonObject] = OrderedDict()
 _geometry_cache_lock = threading.Lock()
 
@@ -273,7 +273,7 @@ def _area_out(row: db.Record) -> JsonObject:
         "parent_name": row["parent_name"],
         "name_local": row["name_local"],
         "parent_name_local": row["parent_name_local"],
-        "bbox": [row["bbox_w"], row["bbox_s"], row["bbox_e"], row["bbox_n"]],
+        "bbox": list(_bbox_of(row)),
         "cells": row["cells"],
     }
 
@@ -364,7 +364,7 @@ def _geometry_cache_key(row: db.Record) -> GeometryKey:
 
 
 def _area_etag(row: db.Record) -> str:
-    """The area detail validator: an ASCII hash of the geometry version and name fields."""
+    """The area detail validator, an ASCII hash of the geometry version and name fields."""
     versioned = json.dumps(
         [
             "area-detail-v1",
@@ -396,8 +396,7 @@ def _simplify_geometry(row: db.Record) -> JsonObject:
     except Exception:  # noqa: BLE001 - any malformed stored geometry is returned as is.
         return json.loads(row["geom_geojson"])
 
-    bbox = (row["bbox_w"], row["bbox_s"], row["bbox_e"], row["bbox_n"])
-    return display_preview(geometry, bbox)
+    return display_preview(geometry, _bbox_of(row))
 
 
 async def read_body(request: Request) -> bytes:
@@ -425,9 +424,8 @@ class ApiGzipMiddleware(GZipMiddleware):
     scene.json and area.geojson shrink by about three quarters when compressed, so they
     are served with gzip when the client accepts it and the body passes the minimum size.
     Every other bundle file stays uncompressed so Zarr byte ranges remain exact, and any
-    bundle request with a Range header stays uncompressed for the same reason. The release
-    keeps bundles on R2 behind a VPS, so the R2 upload must store and serve scene.json and
-    area.geojson compressed while keeping their JSON content type.
+    bundle request with a Range header stays uncompressed for the same reason. External hosting
+    must preserve these byte-range semantics and the JSON content type of compressed files.
     """
 
     def __init__(self, app: ASGIApp, bundles_path: str, minimum_size: int) -> None:

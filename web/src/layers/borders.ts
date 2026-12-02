@@ -102,7 +102,7 @@ function coastStretches(slices: SlicedRun[], rings: Ring[]): SlicedRun[] {
   for (const [ring, vertices] of rings.entries()) {
     const ringRuns = slices
       .filter((slice) => slice.ring === ring)
-      .sort((a, b) => a.first - b.first);
+      .sort((first, second) => first.first - second.first);
 
     let uncoveredFrom = 0;
     for (const run of ringRuns) {
@@ -234,7 +234,7 @@ function borderLayer(id: string, filter: unknown[], paint: Record<string, unknow
   } as Parameters<MapLibreMap["addLayer"]>[0];
 }
 
-/** Paint every mounted border line from the area outline's colour, width and visibility. */
+/** Paint every mounted border line from the area outline's colour, width, and visibility. */
 export function applyBorders(map: MapLibreMap, outline: OutlineState): void {
   for (const id of BORDER_LAYER_IDS) {
     if (!map.getLayer(id)) continue;

@@ -228,7 +228,7 @@ export class ContourLabels {
     if (isGestureActive(map)) this.setLabelsFrozen(true);
   }
 
-  /** Switch the tiers, labels and legend to metres or feet, keeping the map colours. */
+  /** Switch the contour levels, labels, and legend to metres or feet, keeping the map colours. */
   setUnits(unit: string) {
     if (!isUnitFor("m", unit) || unit === this.elevationUnit) return;
 
@@ -444,7 +444,7 @@ function labelledTiers(ladder: ContourLadder): ContourLadder["labelTiers"] {
 }
 
 /**
- * Keep only bold lines in placement until the finer tier shows, so low zooms skip anchors
+ * Keep only bold lines in placement until the finer contour level shows, so low zooms skip anchors
  * the text field would hide anyway while the visible labels stay identical.
  */
 function labelFilter(

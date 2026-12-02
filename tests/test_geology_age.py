@@ -1,4 +1,4 @@
-"""Test the rock-age classes, the GSC ingest and the Geology age layer."""
+"""Test the rock-age classes, the GSC ingest, and the Geology age layer."""
 
 import io
 import subprocess

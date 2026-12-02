@@ -266,7 +266,7 @@ class ClassFieldLayer extends TiledGpuLayer<Gpu> {
   }
 
   /**
-   * Build flags in bounded row strips so entry stays responsive while the opening ids settle.
+   * Build flags in bounded row strips so entry stays responsive while the opening ids are prepared.
    * Strips reuse the flag helper with a halo, so the stitched output matches one full call.
    * The build is shared with the draw, so an abandoned entry waits without cancelling it.
    */

@@ -1,6 +1,6 @@
 """Per-step value statistics of a series chunk, and their merge over any run of steps.
 
-A chunk keeps, for each step, the exact count, sum, minimum and maximum of the values in the
+A chunk keeps, for each step, the exact count, sum, minimum, and maximum of the values in the
 area and their quantiles at SKETCH_PERCENTS. A scene then merges only the steps it shows, so
 its colour range and mean follow the viewed period without reading any array.
 """
@@ -32,9 +32,9 @@ def step_sketch(raster: np.ndarray, area_mask: np.ndarray) -> dict[str, object]:
 
 
 def merged_statistics(sketches: list[dict[str, object]]) -> dict[str, float]:
-    """The display statistics of the values of all the steps: min, max, mean and 98th percentile.
+    """Return the minimum, maximum, mean, and 98th percentile across all steps.
 
-    The mean, minimum and maximum are exact. The percentile pools the steps' quantiles, each
+    The mean, minimum, and maximum are exact. The percentile pools the steps' quantiles, each
     weighted by the number of values it describes, so it is approximate.
     """
     filled = [sketch for sketch in sketches if sketch["count"]]
@@ -75,26 +75,8 @@ def pooled_percentiles(sketches: list[dict[str, object]], percents: list[float])
     cumulative /= total_count
     point /= total_count
 
-    return [_pooled_value(values, cumulative - point, cumulative, percent) for percent in percents]
-
-
-def _pooled_value(
-    values: np.ndarray, below: np.ndarray, cumulative: np.ndarray, percent: float
-) -> float:
-    """The pooled value at one percentile, snapped to a point mass holding it."""
-    position = int(np.searchsorted(cumulative, percent - PERCENT_TOLERANCE))
-    if position == 0:
-        return float(values[0])
-
-    if percent > below[position] + PERCENT_TOLERANCE:
-        return float(values[position])
-
-    span = below[position] - cumulative[position - 1]
-    if span <= 0:
-        return float(values[position])
-
-    fraction = (percent - cumulative[position - 1]) / span
-    return float(values[position - 1] + fraction * (values[position] - values[position - 1]))
+    below = cumulative - point
+    return [_pooled_value(values, below, cumulative, percent) for percent in percents]
 
 
 def _run_cumulative(sketch: dict[str, object], values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -139,3 +121,22 @@ def _run_cumulative(sketch: dict[str, object], values: np.ndarray) -> tuple[np.n
     share = below + mass
 
     return share, mass
+
+
+def _pooled_value(
+    values: np.ndarray, below: np.ndarray, cumulative: np.ndarray, percent: float
+) -> float:
+    """The pooled value at one percentile, snapped to a point mass holding it."""
+    position = int(np.searchsorted(cumulative, percent - PERCENT_TOLERANCE))
+    if position == 0:
+        return float(values[0])
+
+    if percent > below[position] + PERCENT_TOLERANCE:
+        return float(values[position])
+
+    span = below[position] - cumulative[position - 1]
+    if span <= 0:
+        return float(values[position])
+
+    fraction = (percent - cumulative[position - 1]) / span
+    return float(values[position - 1] + fraction * (values[position] - values[position - 1]))

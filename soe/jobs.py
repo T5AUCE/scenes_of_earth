@@ -1,4 +1,4 @@
-"""Queue validated scene requests, build their pieces in a small pool and record each status."""
+"""Queue validated scene requests, build their pieces in a small pool, and record each status."""
 
 import json
 import logging
@@ -42,7 +42,7 @@ class SceneJobs:
     def submit(self, body: bytes) -> db.Record:
         """Validate a request body and queue its scene, starting the build when it is new.
 
-        Returns the scene row. Raises AreaError, SourceUnavailable or db.Busy (queue full) before
+        Returns the scene row. Raises AreaError, SourceUnavailable, or db.Busy (queue full) before
         any data is read.
         """
         prepared = prepare_scene(self._db_path, self._registry, body)

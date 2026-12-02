@@ -306,11 +306,9 @@ export function mountScene(
     throw error;
   }
 
-  const layerIds = views.flatMap((view) => view.parts.flatMap((part) => part.layerIds));
+  const layerIds = currentLayerIds();
 
-  if (blend) layerIds.push(...blend.parts[0].layerIds);
-
-  // Entry warms the current allocation and first-render work while the old pixels stay.
+  // The old pixels stay responsive while entry prepares the current drawing and its first frame.
   const prepareEntry = (getTime: () => string | null, signal: AbortSignal) =>
     prepareEntryLayers(sceneStore, views, blend, timeline, getTime(), signal);
 
@@ -318,7 +316,7 @@ export function mountScene(
   return { unmount, addNote, timeline, layerIds, store: sceneStore, prepareEntry };
 }
 
-/** What an entry preparation warmed, so staging can check that nothing changed since. */
+/** What entry prepared, so staging can check that nothing changed since. */
 export interface EntryPreparation {
   time: string | null;
   allocation: unknown;
@@ -326,7 +324,7 @@ export interface EntryPreparation {
 }
 
 /**
- * Warm every drawn layer for entry, including first-render work, and fail on the first error.
+ * Prepare every drawn layer for entry, including first-render work, and fail on the first error.
  * A change to the time or choices after this returns is caught by comparing the result.
  */
 async function prepareEntryLayers(

@@ -3,10 +3,12 @@ import { test } from "node:test";
 
 import {
   BUILD_REQUEST_TIMEOUT_MS,
+  getArea,
   getSceneStatus,
   isSceneId,
   loadAreaFeature,
   loadScene,
+  postScene,
   searchAreas,
   searchUrl,
 } from "./api.ts";
@@ -214,13 +216,21 @@ test("loadScene reads the 2.0 manifest, resolves piece hrefs and rejects format 
   await assert.rejects(loadScene("/scenes/example/scene.json"), /format 1\.0/);
 });
 
-test("a failed geometry fetch warns once with the request details", async (context) => {
+test("a failed geometry fetch warns once after three attempts with the request details", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
   context.mock.method(console, "warn", () => {});
-  context.mock.method(globalThis, "fetch", async () => {
+  const fetched = context.mock.method(globalThis, "fetch", async () => {
     throw new TypeError("Failed to fetch");
   });
 
-  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /Failed to fetch/);
+  const rejected = assert.rejects(
+    loadAreaFeature("/scenes/example/area.geojson"),
+    /Failed to fetch/,
+  );
+  await flushRetryDelays(context, 2);
+  await rejected;
+
+  assert.equal(fetched.mock.callCount(), 3);
 
   const warned = console.warn as unknown as WarnMock;
 
@@ -231,16 +241,62 @@ test("a failed geometry fetch warns once with the request details", async (conte
   assert.equal(detail.phase, "area.geojson");
   assert.equal(typeof detail.elapsedMs, "number");
   assert.match(detail.error, /Failed to fetch/);
+  assert.equal(detail.attempts, 3);
   assert.ok(!("status" in detail));
 });
 
-test("a failed status warns once with the HTTP status", async (context) => {
+test("a failed read retries and then succeeds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const fetched = context.mock.method(globalThis, "fetch", async () => {
+    calls += 1;
+    if (calls === 1) throw new TypeError("Failed to fetch");
+
+    return Response.json({ type: "Feature" });
+  });
+
+  const loaded = loadAreaFeature("/scenes/example/area.geojson");
+  await flushRetryDelays(context, 1);
+
+  assert.deepEqual(await loaded, { type: "Feature" });
+  assert.equal(fetched.mock.callCount(), 2);
+});
+
+test("a failed body read retries and then succeeds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  context.mock.method(globalThis, "fetch", async () => {
+    calls += 1;
+    if (calls > 1) return Response.json({ type: "Feature" });
+
+    const body = new ReadableStream({
+      start(controller) {
+        controller.error(new TypeError("Failed to fetch"));
+      },
+    });
+
+    return new Response(body);
+  });
+
+  const loaded = loadAreaFeature("/scenes/example/area.geojson");
+  await flushRetryDelays(context, 1);
+
+  assert.deepEqual(await loaded, { type: "Feature" });
+  assert.equal(calls, 2);
+});
+
+test("a failed status warns once after three attempts with the HTTP status", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
   context.mock.method(console, "warn", () => {});
-  context.mock.method(globalThis, "fetch", async () =>
+  const fetched = context.mock.method(globalThis, "fetch", async () =>
     Response.json({ detail: "boom" }, { status: 500 }),
   );
 
-  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /boom/);
+  const rejected = assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /boom/);
+  await flushRetryDelays(context, 2);
+  await rejected;
+
+  assert.equal(fetched.mock.callCount(), 3);
 
   const warned = console.warn as unknown as WarnMock;
 
@@ -250,16 +306,50 @@ test("a failed status warns once with the HTTP status", async (context) => {
   assert.equal(detail.url, "/scenes/example/area.geojson");
   assert.equal(detail.phase, "area.geojson");
   assert.equal(detail.status, 500);
+  assert.equal(detail.attempts, 3);
   assert.match(detail.error, /boom/);
+});
+
+test("a failed area preview retries and then succeeds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const fetched = context.mock.method(globalThis, "fetch", async () => {
+    calls += 1;
+    if (calls === 1) return Response.json({ detail: "offline" }, { status: 500 });
+
+    return Response.json({ id: "ovt:NAKURU", geometry: null });
+  });
+
+  const loaded = getArea("ovt:NAKURU");
+  await flushRetryDelays(context, 1);
+
+  assert.equal((await loaded).id, "ovt:NAKURU");
+  assert.equal(fetched.mock.callCount(), 2);
+});
+
+test("a failed build submission is not retried", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  const fetched = context.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("Failed to fetch");
+  });
+
+  await assert.rejects(
+    postScene({ area: { type: "boundary", id: "FRA" }, layers: ["rain"] }),
+    /Failed to fetch/,
+  );
+
+  assert.equal(fetched.mock.callCount(), 1);
 });
 
 test("a missing area stays quiet without a warning", async (context) => {
   context.mock.method(console, "warn", () => {});
-  context.mock.method(globalThis, "fetch", async () =>
+  const fetched = context.mock.method(globalThis, "fetch", async () =>
     Response.json({ detail: "no such area" }, { status: 404 }),
   );
 
   await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /no such area/);
+
+  assert.equal(fetched.mock.callCount(), 1);
 
   const warned = console.warn as unknown as WarnMock;
 
@@ -268,24 +358,31 @@ test("a missing area stays quiet without a warning", async (context) => {
 
 test("a pending build stays quiet without a warning", async (context) => {
   context.mock.method(console, "warn", () => {});
-  context.mock.method(globalThis, "fetch", async () =>
+  const fetched = context.mock.method(globalThis, "fetch", async () =>
     Response.json({ detail: "queued" }, { status: 503 }),
   );
 
   await assert.rejects(getSceneStatus("0123456789abcdef0123"), /queued/);
+
+  assert.equal(fetched.mock.callCount(), 1);
 
   const warned = console.warn as unknown as WarnMock;
 
   assert.equal(warned.mock.callCount(), 0);
 });
 
-test("a timed-out fetch warns with a timeout label", async (context) => {
+test("a timed-out fetch retries, then warns once with a timeout label", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
   context.mock.method(console, "warn", () => {});
-  context.mock.method(globalThis, "fetch", async () => {
+  const fetched = context.mock.method(globalThis, "fetch", async () => {
     throw new DOMException("The operation timed out.", "TimeoutError");
   });
 
-  await assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /timed out/);
+  const rejected = assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), /timed out/);
+  await flushRetryDelays(context, 2);
+  await rejected;
+
+  assert.equal(fetched.mock.callCount(), 3);
 
   const warned = console.warn as unknown as WarnMock;
 
@@ -293,7 +390,25 @@ test("a timed-out fetch warns with a timeout label", async (context) => {
   const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
 
   assert.equal(detail.timeout, true);
+  assert.equal(detail.attempts, 3);
   assert.match(detail.error, /TimeoutError/);
+});
+
+test("a timed-out fetch retries and then succeeds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const fetched = context.mock.method(globalThis, "fetch", async () => {
+    calls += 1;
+    if (calls === 1) throw new DOMException("The operation timed out.", "TimeoutError");
+
+    return Response.json({ type: "Feature" });
+  });
+
+  const loaded = loadAreaFeature("/scenes/example/area.geojson");
+  await flushRetryDelays(context, 1);
+
+  assert.deepEqual(await loaded, { type: "Feature" });
+  assert.equal(fetched.mock.callCount(), 2);
 });
 
 test("an unreadable body warns once without a status", async (context) => {
@@ -369,6 +484,83 @@ test("a failed zarr read names the piece it came from", async (context) => {
   assert.equal(detail.url, "https://example.test/pieces/p1/data.zarr/a");
 });
 
+test("a 500 zarr read retries and then succeeds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const store = mergingStore({
+    async get() {
+      calls += 1;
+      if (calls === 1) throw new Error("Unexpected response status 500 Internal Server Error");
+
+      return Uint8Array.from([1, 2]);
+    },
+    async getRange() {
+      return undefined;
+    },
+  });
+
+  const read = store.get("/a");
+  await flushRetryDelays(context, 1);
+
+  assert.deepEqual([...(await read)!], [1, 2]);
+  assert.equal(calls, 2);
+});
+
+test("a 503 zarr read is not retried", async (context) => {
+  context.mock.method(console, "warn", () => {});
+  let calls = 0;
+  const store = mergingStore({
+    async get() {
+      calls += 1;
+      throw new Error("Unexpected response status 503 Service Unavailable");
+    },
+    async getRange() {
+      return undefined;
+    },
+  });
+
+  await assert.rejects(store.get("/a"), /503/);
+
+  assert.equal(calls, 1);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 1);
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.attempts, 1);
+  assert.equal(detail.status, 503);
+});
+
+test("an abort during the retry delay stops a zarr read at once", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  const controller = new AbortController();
+  let calls = 0;
+  const store = mergingStore({
+    async get() {
+      return undefined;
+    },
+    async getRange() {
+      calls += 1;
+      throw new TypeError("Failed to fetch");
+    },
+  });
+
+  const read = store.getRange!("/a", { offset: 0, length: 4 }, { signal: controller.signal });
+  context.mock.timers.tick(1);
+  await flush();
+  controller.abort();
+
+  await assert.rejects(read, (error) => (error as Error).name === "AbortError");
+
+  assert.equal(calls, 1);
+
+  const warned = console.warn as unknown as WarnMock;
+
+  assert.equal(warned.mock.callCount(), 0);
+});
+
 test("a cancelled zarr metadata read stays quiet", async (context) => {
   context.mock.method(console, "warn", () => {});
 
@@ -434,11 +626,31 @@ test("a cancelled zarr suffix read stays quiet", async (context) => {
   assert.equal(warned.mock.callCount(), 0);
 });
 
+interface RetryClock {
+  mock: { timers: { tick(milliseconds: number): void } };
+}
+
+async function flushRetryDelays(context: RetryClock, count: number) {
+  for (let index = 0; index < count; index++) {
+    await flush();
+    context.mock.timers.tick(5000);
+  }
+
+  await flush();
+}
+
+async function flush(turns = 3): Promise<void> {
+  for (let index = 0; index < turns; index++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 interface WarnDetail {
   url: string;
   phase: string;
   elapsedMs: number;
   error: string;
+  attempts: number;
   status?: number;
   timeout?: boolean;
 }

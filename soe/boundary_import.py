@@ -8,6 +8,7 @@ import tempfile
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -160,9 +161,10 @@ def _connectors_lowered(named: str) -> str:
 
 
 def import_ucdb(db_path: Path | str, path: Path | str) -> int:
-    """GHSL UCDB R2024A (GeoPackage or zip of one): urban areas with population >= 1,000,000.
+    """Import urban areas with population >= 1,000,000 from GHSL UCDB R2024A.
 
-    Column names are matched by substring (UCN_MAI name, POP_TOT, CNT_GAD country) because the
+    Read a GeoPackage or a zip containing one. Column names are matched by substring
+    (UCN_MAI name, POP_TOT, CNT_GAD country) because the
     exact R2024A names could not be checked offline. Returns the number of rows stored.
     """
     cities = _read_ucdb(path)
@@ -247,7 +249,7 @@ def store_overture(
     before_replace: Callable[[], None],
     levels: tuple[str, ...] | None = None,
 ) -> Counter[str]:
-    """Replace the boundaries of `source`, their parts, lines and search tokens in one transaction.
+    """Replace boundaries of `source`, their parts, lines, and search tokens in one transaction.
 
     With `levels`, only the rows of `source` at those levels are replaced, and the stored parts
     and disputed lines stay as they are.
@@ -279,8 +281,7 @@ def store_overture(
 def _stage_rows(staging_path: Path, rows: Iterable[db.BoundaryValues | None]) -> Counter[str]:
     """Write the rows to a scratch SQLite file; returns the distinct ids per level."""
     insert = f"INSERT INTO boundaries ({STAGED_COLUMNS}) VALUES ({_placeholders()})"  # noqa: S608 - only module constants are joined in.
-    staging = sqlite3.connect(staging_path, isolation_level=None)
-    try:
+    with closing(sqlite3.connect(staging_path, isolation_level=None)) as staging:
         # The file is thrown away after the copy, so a crash needs no recovery.
         staging.execute("PRAGMA journal_mode=OFF")
         staging.execute("PRAGMA synchronous=OFF")
@@ -301,8 +302,6 @@ def _stage_rows(staging_path: Path, rows: Iterable[db.BoundaryValues | None]) ->
 
         counts = staging.execute("SELECT level, count(DISTINCT id) FROM boundaries GROUP BY level")
         return Counter(dict(counts))
-    finally:
-        staging.close()
 
 
 def _replace_from_staging(

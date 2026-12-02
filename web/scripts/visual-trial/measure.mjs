@@ -112,7 +112,7 @@ export function zoomBand(fittedZoom, zoom) {
 }
 
 /**
- * Returns the sweep's start zoom, end zoom and step from the fitted zoom.
+ * Returns the sweep's start zoom, end zoom, and step from the fitted zoom.
  * A sweep toward higher zooms climbs while a zoom-out sweep descends.
  */
 export function zoomSweepRange(fittedZoom, direction = "in") {
@@ -319,7 +319,7 @@ export function sameSample(first, second) {
   return JSON.stringify(withoutPool(first)) === JSON.stringify(withoutPool(second));
 }
 
-/** Drops the pool counts before the settle comparison, so loading textures never block it. */
+/** Drops pool counts before comparing stable views, so loading textures never block it. */
 function withoutPool(sample) {
   if (!sample || typeof sample !== "object") return sample;
 

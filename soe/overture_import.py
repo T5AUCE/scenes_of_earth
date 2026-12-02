@@ -540,7 +540,7 @@ def open_release(release: str) -> DivisionSource:
 
 
 class Catalog:
-    """Levels, ids, names and parents of all divisions, which fit in memory without geometry."""
+    """Levels, ids, names, and parents of all divisions, which fit in memory without geometry."""
 
     def __init__(self, divisions: Iterable[Division]) -> None:
         self._by_id = {division.id: division for division in divisions}
@@ -1219,13 +1219,9 @@ def _fetch_overpass_levels(
                 raise SystemExit(
                     f"Overpass request failed ({error}); run again to resume"
                 ) from error
-            wait = _retry_wait(delay, fetch_status)
-            print(
-                f"Overpass request failed ({error}). "
-                f"Retrying in {wait:g} s (attempt {attempt}/{OVERPASS_MAX_TRIES})."
+            delay = _report_retry(
+                f"Overpass request failed ({error}).", attempt, delay, fetch_status, sleep
             )
-            sleep(wait)
-            delay = min(delay * 2, OVERPASS_RETRY_MAX_DELAY_SECS)
             continue
         # A connection cut mid-answer raises IncompleteRead, which is not an OSError.
         except (OSError, http.client.HTTPException) as error:
@@ -1233,26 +1229,22 @@ def _fetch_overpass_levels(
                 raise SystemExit(
                     f"Overpass request failed ({error}); run again to resume"
                 ) from error
-            wait = _retry_wait(delay, fetch_status)
-            print(
-                f"Overpass request failed ({error}). "
-                f"Retrying in {wait:g} s (attempt {attempt}/{OVERPASS_MAX_TRIES})."
+            delay = _report_retry(
+                f"Overpass request failed ({error}).", attempt, delay, fetch_status, sleep
             )
-            sleep(wait)
-            delay = min(delay * 2, OVERPASS_RETRY_MAX_DELAY_SECS)
             continue
 
         remark = _overpass_runtime_remark(text)
         if remark is not None:
             if attempt == OVERPASS_MAX_TRIES:
                 break
-            wait = _retry_wait(delay, fetch_status)
-            print(
-                f"Overpass could not finish the query ({remark}). "
-                f"Retrying in {wait:g} s (attempt {attempt}/{OVERPASS_MAX_TRIES})."
+            delay = _report_retry(
+                f"Overpass could not finish the query ({remark}).",
+                attempt,
+                delay,
+                fetch_status,
+                sleep,
             )
-            sleep(wait)
-            delay = min(delay * 2, OVERPASS_RETRY_MAX_DELAY_SECS)
             continue
 
         levels = parse_overpass_levels(text)
@@ -1261,6 +1253,19 @@ def _fetch_overpass_levels(
         return levels
 
     return parse_overpass_levels(text)
+
+
+def _report_retry(
+    message: str,
+    attempt: int,
+    delay_secs: float,
+    fetch_status: Callable[[], str],
+    sleep: Callable[[float], None],
+) -> float:
+    wait = _retry_wait(delay_secs, fetch_status)
+    print(f"{message} Retrying in {wait:g} s (attempt {attempt}/{OVERPASS_MAX_TRIES}).")
+    sleep(wait)
+    return min(delay_secs * 2, OVERPASS_RETRY_MAX_DELAY_SECS)
 
 
 def _retry_wait(fallback_secs: float, fetch_status: Callable[[], str]) -> float:
@@ -1352,7 +1357,7 @@ class DuckDbSource:
             )
 
     def divisions(self) -> list[Division]:
-        """Countries, dependencies, regions, counties, localadmins and relation localities."""
+        """Countries, dependencies, regions, counties, localadmins, and relation localities."""
         cursor = self._connection.execute(
             "SELECT id, country, subtype, parent_division_id, region, names.primary, "  # noqa: S608 - only module constants are joined in.
             f"names.common, local_type['en'], {OSM_RELATIONS}[1].record_id, {CREDITS} "

@@ -185,7 +185,6 @@ export async function createPanel(
     return body;
   }
 
-  // The scene draws its own outline, and reports its progress and failures back through the status.
   async function enterScene(scene: Scene, options: EnterOptions, thisRun: number) {
     const ready = typeof sceneMode === "function" ? await sceneMode() : sceneMode;
 

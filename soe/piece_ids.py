@@ -1,7 +1,7 @@
 """Name the pieces of a scene by content hash, without planning or reading any data.
 
 A scene is a list of pieces, and every piece is named by what it is made from, so two scenes that
-share a piece share its files. The ids come from the area, the layer, the source versions and
+share a piece share its files. The ids come from the area, the layer, the source versions, and
 the generator version, which are all known before the first read.
 """
 
@@ -24,7 +24,7 @@ def area_piece_id(geometry_id: str) -> str:
 
 
 def static_piece_id(geometry_id: str, dataset: Dataset, bbox: Bbox) -> str:
-    """Id of the piece with a static layer's grid, arrays and statistics over the area."""
+    """Id of the piece with a static layer's grid, arrays, and statistics over the area."""
     return _hash(["static", geometry_id, _layer_identity(dataset, bbox)])
 
 

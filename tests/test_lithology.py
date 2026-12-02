@@ -1,4 +1,4 @@
-"""Test lithology COG preparation and reads, registry behaviour and Geology bundles offline."""
+"""Test lithology COG preparation and reads, registry behaviour, and Geology bundles offline."""
 
 import io
 import time
@@ -74,7 +74,7 @@ def coarse_source(monkeypatch):
 
 
 def write_source_map(path: Path) -> None:
-    """Write an 87°N-62°S map: class 14 west of 0, class 5 east of it and two odd columns."""
+    """Write an 87°N-62°S map with class 14 west of 0, class 5 east of it, and two odd columns."""
     columns, rows = 720, 298
     values = np.full((rows, columns), EAST_CLASS, "uint8")
     values[:, : columns // 2] = WEST_CLASS
@@ -690,6 +690,6 @@ def test_geology_over_open_sea_is_refused_before_any_read(tmp_path):
 
 
 def test_glim_version_cannot_match_any_openlandmap_version():
-    # Scene ids hash only source versions, so a shared version would reuse stale bundles.
+    # Distinct source versions keep pieces from reusing data from the wrong edition.
     assert SOURCES["glim"]["version"].startswith("glim-")
     assert not SOURCES["lithology"]["version"].startswith("glim-")

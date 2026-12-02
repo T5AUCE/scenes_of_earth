@@ -459,13 +459,13 @@ export function createHarness() {
     syncNotices: [] as (string | null)[],
     requestedTime: null as string | null,
     preparationTimes: [] as (string | null)[],
-    // How many GPU relief pins had happened when each preparation started.
+    // Each preparation must use the GPU relief base zoom already chosen by the scene.
     pinsAtPreparation: [] as number[],
     // The order in which the entry phases happened, so tests can assert it.
     events: [] as string[],
-    // Every fitted zoom the scene asked the relief base to pin, so tests can assert it.
+    // Tests need every fitted zoom requested for the relief base, including repeated choices.
     terrainBaseZooms: [] as [unknown, number][],
-    // Every fitted zoom the scene pinned for the GPU relief before the flight.
+    // The GPU relief must retain the scene's fitted zoom before the flight begins.
     terrainPins: [] as [unknown, number][],
     // Every class the body ever received, so tests can prove the scene UI never showed.
     classLog: [] as string[],
@@ -593,7 +593,7 @@ export function element() {
   return { append() {}, replaceChildren() {}, hidden: false };
 }
 
-/** Create a manually settled geometry promise for the harness. */
+/** Create a geometry promise whose completion the harness controls. */
 export function deferred() {
   let resolve!: (feature: typeof FEATURE) => void;
   let reject!: (error: Error) => void;
@@ -605,7 +605,7 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 
-/** Create a manually settled data promise for the harness. */
+/** Create a data promise whose completion the harness controls. */
 export function deferredSignal() {
   let resolve!: () => void;
   let reject!: (error: Error) => void;

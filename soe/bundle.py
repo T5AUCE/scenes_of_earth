@@ -50,6 +50,7 @@ def land_fields(area: Area, land_source: JsonObject | None) -> JsonObject:
 
 
 def boundary_block(area: Area) -> JsonObject:
+    """Return the named area's boundary metadata with attribution and any land-cut licence."""
     row = area.boundary
     source = SOURCES[row["source"]]
     block = {
@@ -74,6 +75,7 @@ def boundary_block(area: Area) -> JsonObject:
 
 
 def array_blocks(dataset: Dataset, result: JsonObject) -> dict[str, JsonObject]:
+    """Return array paths and encodings, including source codes when fallback data was used."""
     roles = dict(dataset.roles)
     if result.get("fallback_used"):
         roles[SOURCE_ROLE.name] = SOURCE_ROLE

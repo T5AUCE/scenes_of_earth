@@ -1,4 +1,4 @@
-"""Test offline terrain statistics, build progress and synthetic end-to-end scene builds."""
+"""Test offline terrain statistics, build progress, and synthetic end-to-end scene builds."""
 
 import hashlib
 import itertools
@@ -35,7 +35,6 @@ from soe.sources import (
     SOURCES,
     Bbox,
     CellWindow,
-    CubeSpec,
     Dataset,
     FilledStep,
     Role,
@@ -63,11 +62,13 @@ from tests.helpers import (
     NAIROBI,
     RAIN,
     TERRAIN,
+    EmptyFallbackSource,
     SceneArrays,
     build_nairobi,
     build_scene,
     harmonic_island,
     layer_plan_of,
+    rain_with_gaps,
     read_manifest,
     scene_area_path,
 )
@@ -646,7 +647,7 @@ def test_static_role_without_a_fill_value_fails_the_build_without_a_bundle(tmp_p
     assert not (tmp_path / HASH_A).exists()
 
 
-def build_triangle(tmp_path: Path) -> tuple[dict, zarr.Group]:
+def build_triangle(tmp_path: Path) -> tuple[dict, SceneArrays]:
     """Build a terrain and rain scene over a triangle, so a third of the grid is outside."""
     build_scene(
         HASH_A, Area(TRIANGLE, BOUNDARY), "2015-01", "2015-03", [TERRAIN, RAIN], "Test", tmp_path
@@ -725,13 +726,6 @@ def _rain_with_marked_boundary(missing_cell: bool = False) -> SeriesDataset:
             return raster
 
     return MarkedRain(**{**vars(RAIN), "backend": EmptyFallbackSource()})
-
-
-class EmptyFallbackSource(SyntheticSource):
-    """Keep main-source gaps unfilled by returning no values from fallback cubes."""
-
-    def read_cube(self, spec: CubeSpec, month: str, window: CellWindow) -> np.ndarray:
-        return np.full((window[3], window[2]), np.nan, "float32")
 
 
 def test_real_ring_values_do_not_change_area_statistics_stops_or_counts(tmp_path):
@@ -1044,29 +1038,10 @@ def test_scene_with_preliminary_months_carries_the_notice(tmp_path):
     )
 
 
-def rain_with_gaps(
-    gaps_in: Callable[[str], list[tuple[int, int]]], backend: SyntheticSource | None = None
-) -> SeriesDataset:
-    """Return 10 mm rainfall except at the row-column pairs listed by `gaps_in(step)`."""
-
-    class GappyRain(type(RAIN)):
-        def read_step(self, step: str, bbox: Bbox, factor: int = 1) -> np.ndarray:
-            res = self.grid.res * factor
-            raster = np.full(
-                (round((bbox[3] - bbox[1]) / res), round((bbox[2] - bbox[0]) / res)), 10, "float32"
-            )
-            for row, column in gaps_in(step):
-                raster[row, column] = np.nan
-
-            return raster
-
-    return GappyRain(**{**vars(RAIN), "backend": backend or SyntheticSource()})
-
-
 def build_rain(
     tmp_path: Path, rain: SeriesDataset, area: Area | None = None
-) -> tuple[JsonObject, zarr.Group]:
-    """Build two months of `rain` over Nairobi; return scene.json and the opened Zarr store."""
+) -> tuple[JsonObject, SceneArrays]:
+    """Build two months of `rain` over Nairobi; return the manifest and joined scene arrays."""
     area = area or Area(NAIROBI, BOUNDARY)
     build_scene(HASH_A, area, "2015-01", "2015-02", [rain], "Test", tmp_path)
     document = read_manifest(tmp_path / HASH_A)

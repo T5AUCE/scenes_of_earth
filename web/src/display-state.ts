@@ -179,7 +179,7 @@ export const MAX_OUTLINE_WIDTH_PX = 4;
 /** The step of the area outline width slider, in pixels. */
 export const OUTLINE_WIDTH_STEP_PX = 0.5;
 
-/** The area outline's visibility, colour and width. */
+/** The area outline's visibility, colour, and width. */
 export interface OutlineState {
   shown: boolean;
   /** A preset name or a custom #rrggbb. */
@@ -277,7 +277,7 @@ export interface SceneDisplay {
   off: Set<string>;
   /** Explicit Show as choices; a missing key means the auto rank decides. */
   showAs: Record<string, Draw>;
-  /** The area outline's visibility, colour and width. */
+  /** The area outline's visibility, colour, and width. */
   outline: OutlineState;
 }
 

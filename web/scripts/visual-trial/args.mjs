@@ -13,7 +13,7 @@ const DIRECTIONS = ["in", "out"];
 
 /**
  * The layout command checks one fixed scene. It bundles four layers over a period, so Play,
- * the timeline slider, every card switch, Units radios and Reset all exist on one bundle.
+ * the timeline slider, every card switch, Units radios, and Reset all exist on one bundle.
  */
 const LAYOUT_PLACES = {
   spots: [

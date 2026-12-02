@@ -1,4 +1,4 @@
-"""Validate the scene manifest's layer contract and attribution requirements."""
+"""Validate scene manifests and piece documents against their contracts and attribution rules."""
 
 import itertools
 import math
@@ -23,7 +23,7 @@ COLOUR_PATTERN = re.compile(r"#[0-9a-fA-F]{6}")
 
 MASK_RULE = "1 = area cell, 2 = one-cell ring of real values"
 
-# The web duplicates these names in render/colormap.ts CLASS_PALETTES.
+# The web's render/colormap.ts must accept these palette names too.
 CLASS_PALETTES = ("painted",)
 
 TILE_URL_PARTS = ("{z}", "{x}", "{y}")
@@ -37,8 +37,7 @@ DISTRIBUTION_STATISTIC = "quantiles"
 DISTRIBUTION_PERCENT = 1
 DISTRIBUTION_VALUE_COUNT = 101
 
-# An Overture boundary always carries the ODbL of its sources, and the versioned CC BY
-# name when any of them needs it.
+# Overture boundaries need their sources' ODbL and any required versioned CC BY licence.
 OVERTURE_LICENCE = "ODbL 1.0"
 OVERTURE_CC_LICENCE = "CC BY 4.0"
 
@@ -142,15 +141,7 @@ def _chunk_problems(layer_id: str, time_axis: JsonObject) -> list[str]:
     problems = []
     steps_before = 0
     for chunk in chunks:
-        valid = (
-            isinstance(chunk, dict)
-            and isinstance(chunk.get("href"), str)
-            and chunk["href"]
-            and all(
-                _is_int(chunk.get(key)) and chunk[key] >= 0 for key in ("first", "count", "offset")
-            )
-        )
-        if not valid:
+        if not _is_chunk_reference(chunk):
             return [*problems, f"{layer_id}: time.chunks need an href, first, count and offset"]
 
         if chunk["first"] != steps_before:
@@ -162,6 +153,15 @@ def _chunk_problems(layer_id: str, time_axis: JsonObject) -> list[str]:
         problems.append(f"{layer_id}: time.chunks must hold time.count steps")
 
     return problems
+
+
+def _is_chunk_reference(chunk: object) -> bool:
+    return bool(
+        isinstance(chunk, dict)
+        and isinstance(chunk.get("href"), str)
+        and chunk["href"]
+        and all(_is_int(chunk.get(key)) and chunk[key] >= 0 for key in ("first", "count", "offset"))
+    )
 
 
 def _generator_problems(generator: object) -> list[str]:

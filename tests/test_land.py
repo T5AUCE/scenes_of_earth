@@ -213,7 +213,7 @@ def test_outline_covers_the_land_and_stays_off_the_neighbours_land(tmp_path):
     assert clip.display.intersection(neighbour).area < 1e-9
 
 
-def as_served(geometry):
+def as_served(geometry: BaseGeometry) -> BaseGeometry:
     """The geometry on the build's rounding grid, then without the grid's precision model.
 
     Intersecting a fixed-precision geometry snaps to its grid and can hide an overlap.
@@ -221,7 +221,7 @@ def as_served(geometry):
     return shapely.set_precision(shapely.set_precision(geometry, land.OUTLINE_PRECISION_DEG), 0)
 
 
-def zigzag_edge(x_deg, amplitude_deg, count=200):
+def zigzag_edge(x_deg: float, amplitude_deg: float, count: int = 200) -> list[tuple[float, float]]:
     """Points of a vertical edge at `x_deg` from south to north, bending in and out."""
     return [(x_deg - (index % 2) * amplitude_deg, index / count) for index in range(count + 1)]
 
@@ -484,7 +484,7 @@ def test_city_area_keeps_the_land_another_city_holds(tmp_path):
     assert clipped.display.intersection(west).area > 0.3
 
 
-def add_boundaries(db_path, parts):
+def add_boundaries(db_path: Path | str, parts: dict[str, BaseGeometry]) -> None:
     rows = [
         boundary_row(
             f"ovt:{name}", "state", name, bbox=part.bounds, geometry=json.dumps(mapping(part))
@@ -494,7 +494,7 @@ def add_boundaries(db_path, parts):
     db.add_boundaries(db_path, "Overture Maps divisions", rows)
 
 
-def named_area(db_path, name):
+def named_area(db_path: Path | str, name: str) -> Area:
     boundary = db.get_boundary(db_path, f"ovt:{name}")
     return Area(shapely.from_geojson(boundary["geom_geojson"]), boundary)
 

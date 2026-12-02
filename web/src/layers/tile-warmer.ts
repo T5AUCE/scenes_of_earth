@@ -1,4 +1,4 @@
-/** Plain HTTP-cache warmer that fetches tile URLs ahead of the camera. */
+/** Fetch tile URLs ahead of the camera into the browser HTTP cache. */
 import {
   beginWarmer,
   noteDwellWarmerRequest,
@@ -8,15 +8,15 @@ import {
 import { DWELL_REQUEST_CAP, type DwellViewport } from "../render/tile-viewport";
 import type { PreloadMap, PreloadSource, PreloadTask } from "./tile-prefetch";
 
-/** Concurrent warmer fetches, kept low so visible tiles stay first in the browser queue. */
+/** Concurrent preload fetches, kept low so visible tiles stay first in the browser queue. */
 export const WARMER_LANES = 3;
-/** Warmed and missing keys remembered, so ocean tiles are not refetched every dwell. */
+/** Loaded and missing keys remembered, so ocean tiles are not refetched each time the camera stops. */
 export const MAX_WARMER_KEYS = 2000;
 
-/** Dwell fallback delay, long enough for the visible tiles to claim the network first. */
+/** Loading delay after the camera stops, long enough for visible tiles to claim the network first. */
 export const DWELL_IDLE_FALLBACK_MS = 400;
 
-/** The map surface the warmer listens to and reads the resting viewport from. */
+/** The map surface used to detect when the camera stops and read its viewport. */
 export type WarmerMap = PreloadMap & {
   getZoom?: () => number;
   getBounds?: () => {
@@ -45,7 +45,7 @@ interface WarmerActive {
   dwell: boolean;
 }
 
-/** A bounded key set that forgets its oldest key, so the dwell memo never grows. */
+/** A bounded key set that forgets its oldest key, so repeated loading cannot grow memory use. */
 class WarmerKeySet {
   private readonly keys = new Set<string>();
 
@@ -74,16 +74,16 @@ class WarmerKeySet {
 /**
  * Fetch scene tile URLs so the browser HTTP cache holds them before the camera needs
  * them. MapLibre then loads them as normal. Each task reads its response to a Blob
- * so the cache entry completes while the warmer drops the returned value. A missing
- * memo keeps ocean tiles from refetching every dwell. Basemap and direct DEM
+ * so the cache entry completes while the returned value is dropped. Remembering missing keys
+ * keeps ocean tiles from being fetched again each time the camera stops. Basemap and direct DEM
  * downloads run at low priority so visible requests stay first. DEM tiles through
- * the worker manager reuse its own queue. Entry warms the scene pyramid once.
- * Each moveend after landing arms one dwell that runs on the first idle or after
- * a short fallback delay, so playback without idle still warms. Re-arming replaces
- * the pending trigger, and a new gesture or destroy cancels it. Each dwell replaces
- * the previous dwell with the resting viewport inside a shared cap. The cap and
- * the launches are shared round-robin across sources
- * so every source warms on the first dwell. Each source keeps ancestors first, then
+ * the worker manager reuse its own queue. Entry loads the scene pyramid once.
+ * Each moveend after landing schedules loading on the first idle or after
+ * a short fallback delay, so loading continues during playback without idle. Scheduling again
+ * replaces the pending trigger, and a new gesture or destroy cancels it. Each run replaces
+ * the previous run with the current viewport inside a shared cap. The cap and
+ * launches are shared round-robin across sources
+ * so every source loads on the first run. Each source keeps ancestors first, then
  * nearest the viewport centre first within a level. Entry never waits on it.
  */
 export class TileWarmer {
@@ -154,7 +154,7 @@ export class TileWarmer {
     this.report();
   }
 
-  /** Begin warming for a scene that the camera fits at this zoom. */
+  /** Begin loading ahead for a scene that the camera fits at this zoom. */
   start(fittedZoom: number): void {
     if (this.destroyed || this.fittedZoom !== null) return;
 
@@ -185,7 +185,7 @@ export class TileWarmer {
     this.wake();
   }
 
-  /** Warmed and planned tasks. No bytes are held because each body is dropped after reading. */
+  /** Loaded and planned tasks. No bytes are held because each body is dropped after reading. */
   progress(): { done: number; total: number; bytes: number } {
     let done = 0;
     let total = 0;
@@ -198,13 +198,13 @@ export class TileWarmer {
     return { done, total, bytes: 0 };
   }
 
-  /** Whether every planned task has settled, so failures never block anything. */
+  /** Whether every planned task has completed or failed, so failures never block anything. */
   isSettled(): boolean {
     const { done, total } = this.progress();
     return done >= total;
   }
 
-  /** Wait until every planned task settles, waking on each report instead of polling. */
+  /** Wait for every planned task to complete or fail, waking on each report instead of polling. */
   async settled(signal?: AbortSignal): Promise<void> {
     while (true) {
       if (this.destroyed || signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -214,13 +214,13 @@ export class TileWarmer {
     }
   }
 
-  /** Mark the camera landing, so dwells start warming the resting viewport. */
+  /** Mark the camera landing, so loading can start for the viewport after the camera stops. */
   noteLanded(): void {
     this.isLanded = true;
     this.armDwell();
   }
 
-  /** Arm one dwell run on the first idle or the fallback delay after landing. */
+  /** Schedule one loading run on the first idle or the fallback delay after landing. */
   private armDwell(): void {
     if (this.destroyed || !this.isLanded) return;
 
@@ -229,7 +229,7 @@ export class TileWarmer {
     this.dwellTimer = setTimeout(() => this.fireDwell(), DWELL_IDLE_FALLBACK_MS);
   }
 
-  /** Run the armed dwell once, so a late idle cannot launch it twice. */
+  /** Run the scheduled loading once, so a late idle cannot launch it twice. */
   private fireDwell(): void {
     if (!this.dwellArmed) return;
 
@@ -237,7 +237,7 @@ export class TileWarmer {
     this.warmDwell();
   }
 
-  /** Drop the pending dwell trigger and its queued work when a gesture supersedes it. */
+  /** Drop scheduled loading and its queued work when a gesture supersedes it. */
   private cancelDwell(): void {
     this.dwellArmed = false;
     if (this.dwellTimer !== null) {
@@ -248,7 +248,7 @@ export class TileWarmer {
     this.clearQueuedDwell();
   }
 
-  /** Drop the queued dwell work that a new gesture superseded, keeping entry work. */
+  /** Drop queued work for the previous viewport when a gesture starts, keeping entry work. */
   private clearQueuedDwell(): void {
     let dropped = false;
 
@@ -456,7 +456,7 @@ export class TileWarmer {
     job.abort.abort();
   }
 
-  /** Warm the resting viewport once per dwell, replacing the previous dwell. */
+  /** Load ahead for the viewport after the camera stops, replacing its previous run. */
   private warmDwell(): void {
     if (this.destroyed || !this.isLanded || this.fittedZoom === null) return;
 
@@ -600,7 +600,7 @@ function isThroughZoom(taskZoom: number | undefined, zoom: number): boolean {
   return taskZoom === undefined || taskZoom <= zoom;
 }
 
-/** Whether an HTTP failure is a missing ocean tile that should not warm again. */
+/** Whether an HTTP failure is a missing ocean tile that should not be requested again. */
 function isMissingResponse(error: unknown): boolean {
   const message = (error as Error)?.message ?? "";
   return message.includes("Bad response: 404");

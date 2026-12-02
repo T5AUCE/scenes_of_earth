@@ -1,4 +1,4 @@
-"""ISO 3166-1 alpha-2 to alpha-3 country codes, for sources that name countries by alpha-2.
+"""Map ISO 3166-1 alpha-2 country codes to alpha-3 for sources that supply two-letter codes.
 
 Kosovo has no ISO code, so XK and XKX are the widely used user-assigned pair. Clipperton's CP is an
 exceptional reservation.

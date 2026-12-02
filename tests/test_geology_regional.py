@@ -1,4 +1,4 @@
-"""Test the regional geology patchwork: name tables, compositing, provenance and notices."""
+"""Test regional geology name tables, compositing, provenance, and notices."""
 
 import logging
 import struct
@@ -1168,7 +1168,7 @@ def test_sim3340_ingest_rasterises_units_and_splits_polygons_over_180(tmp_path, 
 
 
 def write_gmna_source(folder: Path) -> None:
-    """Write a GMNA-style shapefile with an onshore unit, ice and a seafloor unit.
+    """Write a GMNA-style shapefile with an onshore unit, ice, and a seafloor unit.
 
     The Cretaceous sedimentary unit is onshore Mexico, the ice is Greenland and the starred
     volcanic unit is seafloor, so only the first two reach the COGs.

@@ -3942,7 +3942,7 @@ function withRuns(runs: number[][]) {
   return { ...FEATURE, properties: { border_runs: runs } };
 }
 
-/** Track layer order through adds, moves and removals for ocean cover assertions. */
+/** Track layer order through adds, moves, and removals for ocean cover assertions. */
 function trackOrder(harness: ReturnType<typeof createHarness>, initial: string[]) {
   const order = [...initial];
   const place = (id: string, beforeId?: string) => {
@@ -3985,7 +3985,7 @@ function assertSceneUiNeverShown(harness: ReturnType<typeof createHarness>) {
   assert.deepEqual(reveals, []);
 }
 
-/** Settle everything entry prepares, which is the layer data and the hidden mask. */
+/** Complete preparation of the layer data and hidden mask needed for entry. */
 async function finishPreparation(harness: ReturnType<typeof createHarness>) {
   harness.data.resolve();
   harness.geometry.resolve(FEATURE);
@@ -3999,7 +3999,6 @@ function cssBlocks(sheet: string, selector: string): string[] {
   return [...sheet.matchAll(pattern)].map((match) => match[1]);
 }
 
-/** The stylesheet's default flight length, which every derived entry timing divides by. */
 /** Read the scaling factors of one derived entry timing for the flight or reveal base. */
 function timingFactors(blocks: string[], name: string, base: string): [number, number] {
   for (const block of blocks) {

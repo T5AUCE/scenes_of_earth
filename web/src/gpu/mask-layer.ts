@@ -127,8 +127,9 @@ void main() {
 
 /**
  * Cover everything outside the rings with the page background, without tiles. The rings are
- * filled into an offscreen stencil before the map draws, by flipping one bit per fan, all in one draw per world copy, so that
- * nesting decides what is outside, and the result is composited once at each layer's opacity.
+ * filled into an offscreen stencil before the map draws by flipping one bit per fan.
+ * One draw per world copy lets nesting decide what is outside. The result is composited once
+ * at each layer's opacity.
  * One layer per id is returned, and all of them share one target, so the fill is drawn once
  * per frame and only when the camera moved. At 2x that target costs about 20 bytes per canvas
  * pixel, which is 41 MB at 1920 x 1080. Programs and the target are built on the
@@ -314,7 +315,7 @@ export class MaskFill {
   prepare(gl: WebGL2RenderingContext, mainMatrix: ArrayLike<number>, isVisible: boolean) {
     if (this.isFailed) return false;
 
-    // The common frame needs no GL state read: the target fits and is already filled.
+    // The common frame skips reading GL state because the target already fits and is filled.
     const gpu = this.gpu;
     if (gpu && this.hasTargetForCanvas(gl, gpu) && (!isVisible || this.isFilledFor(mainMatrix))) {
       return isVisible;

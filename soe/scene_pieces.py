@@ -55,27 +55,6 @@ def build_pieces(
         store.ensure(task.piece_id, partial(task.write, report=report))
 
 
-def record_pieces(
-    db_path: Path | str, scene_id: str, recipe: SceneRecipe, store: PieceStore
-) -> None:
-    """Record the recipe's published pieces as used by the scene, so the sweep sees them.
-
-    Pieces that are not published yet are skipped, so this is called before building to keep
-    existing pieces safe and again after to record the new ones.
-    """
-    piece_ids = [recipe.area_piece_id]
-    for layer in recipe.layers:
-        piece_ids.append(layer.piece_id)
-        piece_ids += [chunk.piece_id for chunk in layer.chunks]
-
-    records = [
-        (piece_id, store.document(piece_id)["kind"], store.size(piece_id))
-        for piece_id in piece_ids
-        if store.exists(piece_id)
-    ]
-    db.record_scene_pieces(db_path, scene_id, records)
-
-
 def _missing_tasks(
     recipe: SceneRecipe, area: Area, store: PieceStore, cache_dir: Path
 ) -> list[_PieceTask]:
@@ -182,3 +161,24 @@ def _check_unchanged(dataset: SeriesDataset, chunk: ChunkRecipe) -> None:
     """Refuse to publish a chunk whose local data was replaced while it was read."""
     if dataset.local_revision(chunk.steps) != chunk.revision[1]:
         raise SourceChanged(f"{dataset.title} data changed after the scene was prepared")
+
+
+def record_pieces(
+    db_path: Path | str, scene_id: str, recipe: SceneRecipe, store: PieceStore
+) -> None:
+    """Record the recipe's published pieces as used by the scene, so the sweep sees them.
+
+    Pieces that are not published yet are skipped, so this is called before building to keep
+    existing pieces safe and again after to record the new ones.
+    """
+    piece_ids = [recipe.area_piece_id]
+    for layer in recipe.layers:
+        piece_ids.append(layer.piece_id)
+        piece_ids += [chunk.piece_id for chunk in layer.chunks]
+
+    records = [
+        (piece_id, store.document(piece_id)["kind"], store.size(piece_id))
+        for piece_id in piece_ids
+        if store.exists(piece_id)
+    ]
+    db.record_scene_pieces(db_path, scene_id, records)

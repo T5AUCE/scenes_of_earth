@@ -36,6 +36,7 @@ class PieceStore:
         return self._pieces_dir / piece_id
 
     def exists(self, piece_id: str) -> bool:
+        """Return whether the piece has a published directory."""
         return self.path(piece_id).is_dir()
 
     def document(self, piece_id: str) -> JsonObject:

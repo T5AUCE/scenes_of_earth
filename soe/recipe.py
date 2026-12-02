@@ -62,6 +62,30 @@ def make_recipe(
     return SceneRecipe(piece_ids.scene_id(all_ids, period), area_id, period, layers)
 
 
+def _layer_recipe(
+    geometry_id: str,
+    bbox: Bbox,
+    dataset: Dataset,
+    period: tuple[str, str] | None,
+    revisions: Mapping[str, Revision],
+) -> LayerRecipe:
+    if not isinstance(dataset, SeriesDataset):
+        return LayerRecipe(dataset, piece_ids.static_piece_id(geometry_id, dataset, bbox), [], [])
+
+    grid_id = piece_ids.series_grid_piece_id(geometry_id, dataset, bbox)
+    chunks = []
+    for year, steps in chunk_steps(dataset, period).items():
+        revision = revisions[revision_key(dataset.id, year)]
+        piece_id = piece_ids.chunk_piece_id(grid_id, steps, revision)
+        chunks.append(ChunkRecipe(piece_id, year, steps, revision))
+
+    return LayerRecipe(dataset, grid_id, dataset.steps(*period), chunks)
+
+
+def _layer_piece_ids(layer: LayerRecipe) -> list[str]:
+    return [layer.piece_id, *(chunk.piece_id for chunk in layer.chunks)]
+
+
 def chunk_steps(dataset: SeriesDataset, period: tuple[str, str]) -> dict[int, list[str]]:
     """Every step of each calendar year that holds a requested step, by year.
 
@@ -75,39 +99,12 @@ def chunk_steps(dataset: SeriesDataset, period: tuple[str, str]) -> dict[int, li
     return {year: _steps_of_year(dataset, year) for year in years}
 
 
-def revision_key(dataset_id: str, year: int) -> str:
-    """The key of a chunk's revision in the request and in make_recipe's `revisions`."""
-    return f"{dataset_id}:{year}"
-
-
-def _layer_recipe(
-    geometry_id: str,
-    bbox: Bbox,
-    dataset: Dataset,
-    period: tuple[str, str] | None,
-    revisions: Mapping[str, Revision],
-) -> LayerRecipe:
-    if not isinstance(dataset, SeriesDataset):
-        return LayerRecipe(dataset, piece_ids.static_piece_id(geometry_id, dataset, bbox), [], [])
-
-    grid_id = piece_ids.series_grid_piece_id(geometry_id, dataset, bbox)
-    chunks = [
-        _chunk_recipe(grid_id, year, steps, revisions[revision_key(dataset.id, year)])
-        for year, steps in chunk_steps(dataset, period).items()
-    ]
-
-    return LayerRecipe(dataset, grid_id, dataset.steps(*period), chunks)
-
-
-def _chunk_recipe(grid_id: str, year: int, steps: list[str], revision: Revision) -> ChunkRecipe:
-    return ChunkRecipe(piece_ids.chunk_piece_id(grid_id, steps, revision), year, steps, revision)
-
-
-def _layer_piece_ids(layer: LayerRecipe) -> list[str]:
-    return [layer.piece_id, *(chunk.piece_id for chunk in layer.chunks)]
-
-
 def _steps_of_year(dataset: SeriesDataset, year: int) -> list[str]:
     first_day = YEAR_START_TEMPLATE.format(year=year)
     next_year_first_day = YEAR_START_TEMPLATE.format(year=year + 1)
     return [step for step in dataset.steps(first_day, next_year_first_day) if int(step[:4]) == year]
+
+
+def revision_key(dataset_id: str, year: int) -> str:
+    """The key of a chunk's revision in the request and in make_recipe's `revisions`."""
+    return f"{dataset_id}:{year}"

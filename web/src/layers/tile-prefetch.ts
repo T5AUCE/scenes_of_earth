@@ -1,4 +1,4 @@
-/** Scene preload shared types with the warmer-only opener. */
+/** Shared scene preload types and the opener for loading tiles ahead of the camera. */
 import type { Map as MapLibreMap } from "maplibre-gl";
 
 import type { TileLayerKey } from "../dev-stats";
@@ -7,20 +7,20 @@ import { TileWarmer } from "./tile-warmer";
 
 /** One unit of preload work, such as a tile download or a contour trace. */
 export interface PreloadTask {
-  /** Dedupes the task. A download uses its tile URL, which is also its warm key. */
+  /** Deduplicates the task by its key, which is the tile URL for a download. */
   key: string;
   /** The tile zoom this task serves. */
   zoom?: number;
   /** Do the work and resolve with the downloaded body, or nothing when it lives elsewhere. */
   run(abort: AbortController): Promise<Blob | undefined>;
-  /** Task keys that must already be warmed before this task may launch. */
+  /** Task keys that must already be loaded before this task may launch. */
   needs?: string[];
 }
 
-/** A pluggable kind of preload, such as the DEM pyramid, the basemap or the contour traces. */
+/** A pluggable kind of preload, such as the DEM pyramid, the basemap, or the contour traces. */
 export interface PreloadSource {
   id: string;
-  /** The dev readout layer that credits this source's warmed requests. */
+  /** The dev readout layer that credits this source's requests made ahead of the camera. */
   layer: TileLayerKey;
   /** Tasks running at once, which keeps preload from crowding visible requests. */
   lanes: number;
@@ -28,16 +28,16 @@ export interface PreloadSource {
   after?: string;
   /** The tasks for a scene fitted at this zoom, in priority order. */
   tasks(fittedZoom: number): PreloadTask[];
-  /** Dwell tasks for the resting viewport, bounded so pans never flood the network. */
+  /** Tasks for the viewport after the camera stops, bounded so pans never flood the network. */
   dwell?(viewport: DwellViewport, fittedZoom: number, currentZoom: number): PreloadTask[];
-  /** Stops work the source runs outside the warmer's queue, when it is removed or the warmer is destroyed. */
+  /** Stops work outside the preload queue when this source is removed or preloading ends. */
   close?(): void;
 }
 
-/** The map surface the warmer listens to for its dwell timing. */
+/** The map surface used to schedule loading after the camera stops. */
 export type PreloadMap = Pick<MapLibreMap, "on" | "off">;
 
-/** The preload of the open scene, which is always the HTTP-cache warmer. */
+/** The open scene's preload, which fills the browser HTTP cache ahead of the camera. */
 export type ScenePreloader = TileWarmer;
 
 let current: ScenePreloader | null = null;

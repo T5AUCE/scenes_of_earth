@@ -62,17 +62,9 @@ CLIP_WORKERS_BY_LEVEL = {"country": 1, "state": 4}  # levels whose clips the imp
 # The limit counts virtual memory, so a runaway GEOS call raises instead of ending the pool.
 CLIP_WORKER_LIMIT_BYTES = 6 * 1024**3
 TERRITORIAL_LEVELS = ("country", "state")  # levels whose maritime extent holds all their land
-# Member frames merge slivers below the build rounding precision before their union.
+# Slivers below the build rounding precision must merge before member frames are united.
 FRAME_SNAP_DEG = OUTLINE_PRECISION_DEG
-# Version 2 removes the whole neighbour inside the display, not only the margin part.
-# Version 3 buffers the neighbour before any grid snapping, so a neighbour narrower
-# than the grid still leaves a gap.
-# Version 4 grows the display outline past its tolerance, so it holds all the land.
-# Version 5 widens the sea margin to a 400th of the span and stops it at land borders.
-# Version 6 counts the grown shape and cuts the sea once, so later outlines may differ.
-# Version 7 cuts an area with a maritime extent to its own shape and simplifies borders by level.
-# Version 8 finds shared borders by their distance to neighbours and draws them on display edges.
-# Version 9 draws the exact land edge, with no sea margin and no ray cuts.
+# A changed clipping method must not reuse stored geometry from an older method.
 CLIP_METHOD_VERSION = 9
 SLOW_CLIP_SECS = 30  # clips slower than this print one line, so slow areas stay visible
 
@@ -184,8 +176,7 @@ def clip_to_land(
     frame = _valid(frame)
     held = _held_by_neighbours(frame, neighbours, grow_deg)
     margin = frame.buffer(grow_deg).difference(frame).difference(held)
-    # The union keeps lines where a neighbour sliver only touches the frame, so only
-    # its polygons are kept for the land search and the outline below.
+    # Neighbour slivers can leave lines in the union, so only polygons may contribute land.
     reach = shapely.union_all(_polygonal_parts(frame.union(margin)))
     parts = _land_inside(store, reach, min_part_deg2)
 
@@ -609,9 +600,7 @@ def _cached_clip(
     db_path: Path | str, store: Path | str, version: str, area: Area, frame: BaseGeometry
 ) -> tuple[LandClip, str]:
     """The clip of the area and its revision, stored when it was not yet."""
-    neighbours = _neighbours(db_path, area, frame)
-    revision = _clip_revision(db_path, area, frame, neighbours)
-    digest = _clip_digest(area, frame, revision)
+    neighbours, revision, digest = _clip_inputs(db_path, area, frame)
     stored = db.get_land_clip(db_path, digest, version, CLIP_METHOD_VERSION)
     if stored is not None:
         return LandClip(*shapely.from_wkb(stored)), revision
@@ -622,11 +611,18 @@ def _cached_clip(
     return clip, revision
 
 
+def _clip_inputs(
+    db_path: Path | str, area: Area, frame: BaseGeometry
+) -> tuple[list[Neighbour], str, str]:
+    neighbours = _neighbours(db_path, area, frame)
+    revision = _clip_revision(db_path, area, frame, neighbours)
+    return neighbours, revision, _clip_digest(area, frame, revision)
+
+
 def _stored_clip(db_path: Path | str, version: str, area: Area) -> LandClip | None:
     """The clip that is stored for the area, or None without one. Nothing is computed."""
     frame = unwrap(area.geom)
-    revision = _clip_revision(db_path, area, frame, _neighbours(db_path, area, frame))
-    digest = _clip_digest(area, frame, revision)
+    _, _, digest = _clip_inputs(db_path, area, frame)
     stored = db.get_land_clip(db_path, digest, version, CLIP_METHOD_VERSION)
 
     return None if stored is None else LandClip(*shapely.from_wkb(stored))

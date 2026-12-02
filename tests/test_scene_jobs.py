@@ -1,4 +1,4 @@
-"""Test that a scene job builds missing pieces once, publishes the manifest and tracks piece use."""
+"""Test that a scene job builds missing pieces once, publishes its manifest, and tracks pieces."""
 
 import json
 import threading

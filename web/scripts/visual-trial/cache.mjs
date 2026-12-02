@@ -42,8 +42,7 @@ export async function installCache(context, dir) {
   });
 }
 
-// A stale cached response still answers a run when the upstream host cannot be reached, and
-// without one the result is null.
+// A stale response keeps a trial usable when the upstream host cannot be reached.
 async function revalidate(route, request, stored) {
   const headers = { ...request.headers(), ...makeValidatorHeaders(stored) };
   let response;

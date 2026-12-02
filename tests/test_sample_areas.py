@@ -1,4 +1,4 @@
-"""Sample-area tests: the bundled geometries and how seeding treats real boundaries."""
+"""Test bundled sample geometries and how seeding treats real boundaries."""
 
 import json
 

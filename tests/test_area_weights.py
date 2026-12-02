@@ -28,7 +28,7 @@ def test_half_cell_outline_gives_fraction_one_half():
 def _single_cell(
     north_deg: float = 0.5, west_deg: float = 0.0
 ) -> tuple[Affine, tuple[int, int], np.ndarray]:
-    """Return transform, shape and all-inside mask of one cell with the given top edge."""
+    """Return transform, shape, and all-inside mask of one cell with the given top edge."""
     transform = Affine(RES_DEG, 0.0, west_deg, 0.0, -RES_DEG, north_deg)
     shape = (1, 1)
     mask = np.ones(shape, dtype="uint8")

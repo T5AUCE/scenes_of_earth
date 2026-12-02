@@ -1,4 +1,4 @@
-"""Plan the pieces of a scene by choosing each layer's grid window, aggregation factor and mask."""
+"""Plan scene pieces by choosing each layer's grid window, aggregation factor, and mask."""
 
 from collections.abc import Callable
 from copy import copy
@@ -40,7 +40,7 @@ MAX_RING_GRID_PASSES = 2
 
 @dataclass
 class LayerPlan:
-    """Grid, mask, outline and area weights of one layer."""
+    """Grid, mask, outline, and area weights of one layer."""
 
     dataset_id: str
     transform: Affine  # of this layer's grid
@@ -61,7 +61,7 @@ class LayerPlan:
 
 @dataclass
 class _PlanCaches:
-    """Reused GeoJSON, ring grids and weights of one area, so layers sharing a grid cost once."""
+    """Reused GeoJSON, ring grids, and weights so layers sharing a grid cost once."""
 
     geojson: dict[int, dict] = field(default_factory=dict)
     rings: dict[tuple, tuple] = field(default_factory=dict)
@@ -93,7 +93,7 @@ def plan_area(area: Area) -> AreaPlan:
 
 
 def plan_layer(area_plan: AreaPlan, dataset: Dataset) -> LayerPlan:
-    """Work out the grid, mask and weights of one layer from the area and the layer alone.
+    """Work out the grid, mask, and weights of one layer from the area and the layer alone.
 
     The result never depends on other layers or on the period, so one piece built from it serves
     every scene of the area. A series layer gets the aggregation factor that fits one year of
@@ -120,7 +120,7 @@ def plan_layer(area_plan: AreaPlan, dataset: Dataset) -> LayerPlan:
         _check_static_size(dataset, geometry, window, caches)
         factor = 1
 
-    layer_plan = _layer_plan(dataset, geometry, window, factor, [], notices, caches)
+    layer_plan = _layer_plan(dataset, geometry, window, factor, notices, caches)
     if dataset.time_varying:
         # Ring growth after the first check can widen the window.
         _check_year_source_size(dataset.grid.span(layer_plan.bbox))
@@ -420,7 +420,7 @@ def _ring_grid(
 def _ring_key(
     dataset: Dataset, geometry: BaseGeometry, window: CellSpan, factor: int, res: float
 ) -> tuple:
-    """Cache key of a ring grid; layers sharing grid, coverage and window share the work."""
+    """Cache key of a ring grid; layers sharing grid, coverage, and window share the work."""
     return (id(geometry), window, factor, dataset.grid, dataset.coverage, dataset.time_varying, res)
 
 
@@ -503,10 +503,10 @@ def _layer_plan(
     geometry: BaseGeometry,
     window: CellSpan,
     factor: int,
-    steps: list[str],
     clip_notices: list[str],
     caches: _PlanCaches,
 ) -> LayerPlan:
+    steps: list[str] = []
     transform, grid_shape, bbox, res, mask = _ring_grid(dataset, geometry, window, factor, caches)
     notices = list(clip_notices)
     if factor > 1:

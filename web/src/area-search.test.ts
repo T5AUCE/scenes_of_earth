@@ -269,7 +269,8 @@ test("a failed fetch while hidden keeps its notice until the outline is shown", 
 
   await harness.pick(0);
   harness.hideOutline();
-  outline.resolve(new Response("", { status: 500 }));
+  // A 404 is not retried, so the failure reaches the notice at once.
+  outline.resolve(new Response("", { status: 404 }));
   await flush();
 
   assert.equal(harness.chosenText(), "Currently selected - Nakuru (approximate outline)");

@@ -50,7 +50,7 @@ const NAME_PREFERENCE_OPTIONS = [
   { value: "local", label: "Local" },
 ];
 
-// The panel still passes the old shape, so binding finds the new toggle here.
+// Controls without an explicit name toggle find the one created alongside the search input.
 const nameToggleBySearch = new WeakMap<HTMLInputElement, HTMLSelectElement>();
 
 /** The existing combobox and selected-area label owned by one search interaction. */
@@ -252,7 +252,7 @@ export function bindAreaSearch(
 
     const name = preferredName(pickedHit.name, pickedHit.name_local, preference);
     const previousName = preferredName(pickedHit.name, pickedHit.name_local, previous);
-    chosen.textContent = `${AREA_PREFIX}${name}${pickedApproximate ? " (approximate outline)" : ""}`;
+    chosen.textContent = selectedNameText(name, pickedApproximate);
 
     // An edited query is the viewer's next search, so only the untouched pick label follows.
     if (search.value === previousName) search.value = name;
@@ -301,7 +301,7 @@ export function bindAreaSearch(
     pickedHit = hit;
     pickedApproximate = false;
     const name = preferredName(hit.name, hit.name_local, preference);
-    chosen.textContent = `${AREA_PREFIX}${name}`;
+    chosen.textContent = selectedNameText(name, false);
     search.value = name;
     isOutlineHidden = false;
     outlineNotice = null;
@@ -323,7 +323,7 @@ export function bindAreaSearch(
       const name = preferredName(hit.name, hit.name_local, preference);
       geometry = bboxGeometry(hit.bbox);
       pickedApproximate = true;
-      chosen.textContent = `${AREA_PREFIX}${name} (approximate outline)`;
+      chosen.textContent = selectedNameText(name, true);
       pendingNotice = `Outline unavailable for ${name}; showing an approximate outline.`;
 
       if (!isOutlineHidden) onOutlineNotice?.(pendingNotice);
@@ -462,6 +462,10 @@ export function createSearchControls(root: HTMLElement) {
   results.hidden = true;
 
   return { search, level, results, namePreference };
+}
+
+function selectedNameText(name: string, approximate: boolean) {
+  return `${AREA_PREFIX}${name}${approximate ? " (approximate outline)" : ""}`;
 }
 
 function bboxGeometry([west, south, east, north]: Bbox): AreaFeature["geometry"] {

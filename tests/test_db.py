@@ -1,4 +1,4 @@
-"""Database tests: schema upgrades of existing files and scene state across restarts."""
+"""Test database schema upgrades of existing files and scene state across restarts."""
 
 import json
 import sqlite3
@@ -1086,7 +1086,7 @@ def test_delete_cgaz_removes_rows_tokens_clips_and_keeps_search_valid(tmp_path):
 
 
 def add_brazil_and_australia(path: Path) -> None:
-    """Brazil has states and municipalities only, Australia also has counties."""
+    """Brazil has states and municipalities only, while Australia also has counties."""
     db.init(path)
     db.add_boundaries(
         path,

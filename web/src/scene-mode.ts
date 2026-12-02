@@ -95,7 +95,7 @@ const DOCK_GAP_PX = 8;
 export type SceneEntry = "push" | "replace" | "keep";
 
 /**
- * Say which time a scene opens at, as a year, month or day, and how history records the entry.
+ * Say which time a scene opens at, as a year, month, or day, and how history records the entry.
  * A shared link may also bring display settings.
  */
 export interface EnterOptions {
@@ -105,7 +105,7 @@ export interface EnterOptions {
   buildPanel?: EntryPanel;
 }
 
-/** The build panel as entry sees it: it shows progress and failures and ignores input meanwhile. */
+/** The build panel during entry, showing progress and failures while ignoring input. */
 export interface EntryPanel {
   showStatus(text: string): void;
   setBusy(isBusy: boolean): void;
@@ -516,7 +516,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
       return settleOnCurrentEntry(preparation);
     }
 
-    // An abandoned entry settles the geometry wait at once so a known failure shows promptly.
+    // An abandoned entry ends the geometry wait at once so a known failure shows promptly.
     async function addMasksWhenLoaded() {
       const { signal } = entryRun;
       const aborted = new Promise<null>((resolve) => {
@@ -938,7 +938,7 @@ function createSceneClock(target: SceneTarget) {
       if (entry === "replace") history.replaceState(null, "", published.url);
 
       // The dialog is closed on entry, so a stale full-view state is dropped.
-      // A kept entry still reads its old address, so an old scene id becomes the request link.
+      // A kept scene-id link must use its stored request so it can reopen after its files expire.
       if (entry === "keep" && (history.state?.panel || !isCurrentAddress(target))) {
         history.replaceState(null, "", published.url);
       }
@@ -1031,7 +1031,7 @@ function addHiddenMask(
   const rings = [...exteriors, ...interiors].map(
     (ring) => shiftLongitudes(ring, shift) as number[][],
   );
-  // Both start transparent so the basemap stays stable while required work settles.
+  // Both start transparent so the basemap stays stable while required work completes.
   const options = { rings, color: pageBackground(), opacity: HIDDEN_OPACITY, onFail };
   // The fade sits above the basemap symbols so outside labels hide once it turns opaque.
   const [mask, fade] = createMaskLayers(options, [MASK_ID, FADE_ID]);
@@ -1251,7 +1251,7 @@ function outlines(geometry: AreaFeature["geometry"]) {
  * Repaint the outside masks when the page theme changes, because map paint keeps the colour it
  * was given while the style sheet variable follows the theme. A class
  * toggle moves the attributes and the operating system setting moves the media query, so both
- * are watched. The mask keeps its opacity, visibility and order because only its colour fills
+ * are watched. The mask keeps its opacity, visibility, and order because only its colour fills
  * again.
  */
 function watchPageTheme(

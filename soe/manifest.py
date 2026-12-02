@@ -1,7 +1,7 @@
 """Merge the pieces of a scene into its manifest, reading their JSON and almost no arrays.
 
 The manifest is the scene's scene.json. Each layer names the piece that holds its arrays and a
-series lists the yearly chunks that hold its steps. Statistics, colour stops, area means and
+series lists the yearly chunks that hold its steps. Statistics, colour stops, area means, and
 notices cover the requested steps only, merged from the per-step statistics that the chunks keep.
 """
 
@@ -171,24 +171,8 @@ def _layer_block(layer: LayerRecipe, store: PieceStore) -> JsonObject:
     }
 
 
-def _static_result(document: JsonObject) -> JsonObject:
-    """What a static layer adds to its block, as its piece computed it."""
-    result = document["result"]
-    sources = document["sources"]
-    if "used_sources" in result:
-        sources = result["used_sources"] or sources[:1]
-
-    block = {key: result[key] for key in ("stats", "distribution") if key in result}
-    return {
-        "block": block,
-        "sources": sources,
-        "fallback_used": False,
-        "notices": result.get("notices", []),
-    }
-
-
 def _merge_series(layer: LayerRecipe, document: JsonObject, store: PieceStore) -> JsonObject:
-    """The time axis, statistics, area means and notices of a series over its requested steps."""
+    """The time axis, statistics, area means, and notices of a series over its requested steps."""
     dataset = layer.dataset
     grid_id = layer.piece_id
     chunk_documents = {chunk.year: store.document(chunk.piece_id) for chunk in layer.chunks}
@@ -309,6 +293,22 @@ def _chunk_cell_counts(layer: LayerRecipe, store: PieceStore) -> _CellCounts:
 
 def _chunk_group(chunk: ChunkRecipe, store: PieceStore) -> zarr.Group:
     return zarr.open_group(str(store.path(chunk.piece_id) / STORE_NAME), mode="r")
+
+
+def _static_result(document: JsonObject) -> JsonObject:
+    """What a static layer adds to its block, as its piece computed it."""
+    result = document["result"]
+    sources = document["sources"]
+    if "used_sources" in result:
+        sources = result["used_sources"] or sources[:1]
+
+    block = {key: result[key] for key in ("stats", "distribution") if key in result}
+    return {
+        "block": block,
+        "sources": sources,
+        "fallback_used": False,
+        "notices": result.get("notices", []),
+    }
 
 
 def _period_block(recipe: SceneRecipe) -> JsonObject | None:

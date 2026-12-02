@@ -100,21 +100,6 @@ def prepare_scene(db_path: Path | str, registry: Registry, body: bytes | str) ->
     return PreparedScene(recipe.scene_id, json.dumps(request))
 
 
-def posted_request(request_json: str) -> JsonObject:
-    """A stored request as a body that a new request accepts, so a scene can be asked for again.
-
-    The land version, clip method and neighbour revision are left out because a new request
-    works them out again from the data it finds.
-    """
-    request = json.loads(request_json)
-    area = {key: value for key, value in request["area"].items() if key not in AREA_SPEC_DERIVED}
-    body = {"area": area, "layers": request["layers"], "title": request["title"]}
-    if request["start"] is not None:
-        body.update(start=request["start"], end=request["end"])
-
-    return body
-
-
 def _parse_body(body: bytes | str) -> JsonObject:
     try:
         data = json.loads(body)
@@ -157,7 +142,7 @@ def resolve_area(db_path: Path | str, spec: object) -> Area:
     """Turn a stored area spec into an Area, cut to land when the spec names a land version.
 
     The spec is {"type": "boundary", "id"} or {"type": "polygon", "geometry"}. Raises AreaError
-    when the land polygons, the clip method or the boundaries around the area changed after
+    when the land polygons, the clip method, or the boundaries around the area changed after
     the scene was named, because its id is then wrong.
     """
     area = _parse_area(db_path, spec)
@@ -175,7 +160,7 @@ def resolve_area(db_path: Path | str, spec: object) -> Area:
 
 
 def _parse_area(db_path: Path | str, spec: object) -> Area:
-    """The area asked for, as named or drawn, ignoring land, clip and neighbour entries."""
+    """The area asked for, as named or drawn, ignoring land, clip, and neighbour entries."""
     if not isinstance(spec, dict):
         raise AreaError("area must be an object")
 
@@ -194,7 +179,7 @@ def _parse_area(db_path: Path | str, spec: object) -> Area:
 
 
 def cut_to_land(db_path: Path | str, registry: Registry, layers: list[str], area: Area) -> Area:
-    """The area cut to land, so cells, statistics and the outline stop at the coast.
+    """The area cut to land, so cells, statistics, and the outline stop at the coast.
 
     Raises SourceUnavailable when no land polygons are imported and AreaError when the area has
     no land, both before any data is read. Offline layers keep the area as requested, so tests
@@ -248,8 +233,8 @@ def _area_identity(requested: Area, area: Area) -> tuple[str, JsonObject]:
     """(id that changes when the geometry does, area spec stored in the job's request).
 
     `requested` is the area as asked for and `area` is the same cut to land. An area cut to land
-    also names the land version, the clip method and the revision of the boundaries around it, so
-    a new version of the land polygons, a change to the clip method or a change to a neighbour
+    also names the land version, the clip method, and the revision of the boundaries around it, so
+    a new version of the land polygons, a change to the clip method, or a change to a neighbour
     renames the scene.
     """
     mark = _land_mark(area)
@@ -268,7 +253,7 @@ def _area_identity(requested: Area, area: Area) -> tuple[str, JsonObject]:
 
 
 def _land_mark(area: Area) -> str:
-    """The id suffix naming the land version, clip method and neighbours, or empty."""
+    """The id suffix naming the land version, clip method, and neighbours, or empty."""
     if not area.land_version:
         return ""
 
@@ -280,7 +265,7 @@ def _land_mark(area: Area) -> str:
 
 
 def _with_land_version(spec: JsonObject, area: Area) -> JsonObject:
-    """The area spec, naming the land version, clip method and neighbours when cut to land."""
+    """The area spec, naming the land version, clip method, and neighbours when cut to land."""
     if not area.land_version:
         return spec
 
@@ -370,3 +355,18 @@ def _remote_revision(db_path: Path | str, dataset: Dataset, steps: list[str]) ->
         db.set_revision(db_path, cache_key, period, revision)
 
     return revision
+
+
+def posted_request(request_json: str) -> JsonObject:
+    """A stored request as a body that a new request accepts, so a scene can be asked for again.
+
+    The land version, clip method, and neighbour revision are left out because a new request
+    works them out again from the data it finds.
+    """
+    request = json.loads(request_json)
+    area = {key: value for key, value in request["area"].items() if key not in AREA_SPEC_DERIVED}
+    body = {"area": area, "layers": request["layers"], "title": request["title"]}
+    if request["start"] is not None:
+        body.update(start=request["start"], end=request["end"])
+
+    return body

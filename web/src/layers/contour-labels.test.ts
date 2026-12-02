@@ -406,7 +406,6 @@ test("toggling contours on mid-gesture keeps the labels frozen until moveend", (
   const overlay = new ContourLabels(layerContext(map), fakeDem(), TILES, STATS);
 
   map.emit("movestart");
-  // drawView shows every part layer before it notifies the toggle.
   map.setLayoutProperty(LABEL_ID, "visibility", "visible");
   overlay.part.onToggle?.(true);
 

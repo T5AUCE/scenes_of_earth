@@ -211,7 +211,7 @@ async function exposeSceneReadiness(context) {
     );
     if (masked === source) throw new Error("scene mask readiness hook no longer matches");
 
-    // The flight starts after preparation settles, so its landing is a separate signal.
+    // The flight starts after preparation completes, so its landing is a separate signal.
     const exposed = masked.replace(
       /flight\.hold\(\);/,
       "window.__trialFlightLanded = true;\nflight.hold();",
@@ -227,12 +227,12 @@ async function exposeLayerReadiness(context) {
     const response = await route.fetch();
     const source = await response.text();
     const exposed = source.replace(
-      /const layerIds = views\.flatMap/,
+      /const layerIds = currentLayerIds\(\);/,
       `window.__trialLayersReady = false;
       Promise.all(views.map((view) => view.ready)).then(() => {
         window.__trialLayersReady = views.length === scene.layers.length;
       }).catch((error) => window.__trialErrors.push(String(error)));
-      const layerIds = views.flatMap`,
+      const layerIds = currentLayerIds();`,
     );
     if (exposed === source) throw new Error("scene layer readiness hook no longer matches");
 
@@ -450,7 +450,7 @@ function captureBandRecords(spot, sceneId, fittedZoom, frames, requestCount) {
 }
 
 /**
- * Names a captured frame from its position, zoom and page-relative timestamp.
+ * Names a captured frame from its position, zoom, and page-relative timestamp.
  * The zoom keeps its decimals because integer names would collide across steps.
  */
 export function frameFileName(position, zoom, timestampMs) {
@@ -554,7 +554,7 @@ export function swappedZoomColour(spot) {
   return "era5land_temperature";
 }
 
-/** Applies the in-page half of a zoom variant after the scene settles. */
+/** Applies the in-page half of a zoom variant after the scene finishes loading. */
 async function setupZoomVariant(page, variant) {
   if (variant === "labels-on") await ensureMapDetails(page, true);
   if (variant === "mask-hidden") await hideMask(page);
@@ -876,7 +876,7 @@ async function layoutState(page, viewport, editor) {
 }
 
 /**
- * Opens the Charts gallery, creates a draft and checks its controls and labels.
+ * Opens the Charts gallery, creates a draft, and checks its controls and labels.
  * Each missing step keeps the records it already collected, so a failure reads
  * as one failed check rather than a thrown setup error.
  */
@@ -2168,7 +2168,7 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// The scene entry is done once the mask, the layers and the flight have all landed.
+// Scene entry needs the mask and layers ready as well as the flight landed.
 export function isEntryReady() {
   return (
     window.__trialMaskReady === true
@@ -2441,7 +2441,7 @@ function failedRecord(spot, sceneId, error, watcher, mapErrors) {
 
 /**
  * Zooms one step per frame from the fitted view upward, recording each frame's
- * rAF delta, the render it triggered and whether tiles had loaded. Long tasks
+ * rAF delta, the render it triggered, and whether tiles had loaded. Long tasks
  * keep the zoom of the frame they started in, so the trial bins them per band.
  */
 function zoomSweep([startZoom, endZoom, stepZoom]) {

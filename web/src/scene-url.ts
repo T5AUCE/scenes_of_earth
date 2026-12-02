@@ -1,7 +1,7 @@
 /** Read scene routes and build share links with display choices and time precision. */
 import type { DisplayTokens, Scene, SceneRequest } from "./types";
 
-// The finest step decides whether a link keeps a year, month or day.
+// The finest step decides whether a link keeps a year, month, or day.
 const TIME_PATTERN = /^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/;
 const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
 const LAYER_PATTERN = /^[a-z0-9_]+$/;
@@ -203,7 +203,7 @@ export function withChartsToken(search: string, token: string | null) {
   return query ? `?${query}` : "";
 }
 
-/** A year, month or day in the link selects the first step that starts in it. */
+/** A year, month, or day in the link selects the first step that starts in it. */
 export function timeForPrefix(times: string[], prefix: string) {
   return times.find((time) => time.startsWith(prefix));
 }

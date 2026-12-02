@@ -1,4 +1,4 @@
-"""Test scene request validation, the revision cache and scene ids without network."""
+"""Test scene request validation, the revision cache, and scene ids without network."""
 
 import json
 from dataclasses import replace
@@ -395,7 +395,7 @@ def test_queued_scene_is_cut_to_the_land_version_its_id_names(db_path, land_stor
         resolve_area(db_path, spec)
 
 
-def add_named_pair(db_path, neighbour_east_deg):
+def add_named_pair(db_path: Path | str, neighbour_east_deg: float) -> None:
     """Two same-level boundaries side by side; the second one ends at `neighbour_east_deg`."""
     parts = {"A": box(36, -2, 37, 0), "B": box(37, -2, neighbour_east_deg, 0)}
     rows = [

@@ -1,7 +1,8 @@
-"""Test that pieces are built once, reused across scenes and merged into a valid manifest."""
+"""Test that pieces are built once, reused across scenes, and merged into a valid manifest."""
 
 import json
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,10 +15,19 @@ from soe.areas import Area
 from soe.bundle import MANIFEST_VERSION, validate
 from soe.manifest import make_manifest
 from soe.piece_store import DOCUMENT_NAME, STORE_NAME, PieceStore
+from soe.recipe import SceneRecipe
 from soe.scene_pieces import SourceChanged, build_pieces
 from soe.sources import SOURCES
-from tests.helpers import BOUNDARY, LAND_COVER, NAIROBI, RAIN, TERRAIN, recipe_of
-from tests.test_build import EmptyFallbackSource, rain_with_gaps
+from tests.helpers import (
+    BOUNDARY,
+    LAND_COVER,
+    NAIROBI,
+    RAIN,
+    TERRAIN,
+    EmptyFallbackSource,
+    rain_with_gaps,
+    recipe_of,
+)
 
 AREA = Area(NAIROBI, BOUNDARY)
 
@@ -27,11 +37,11 @@ def store(tmp_path):
     return PieceStore(tmp_path)
 
 
-def build(store: PieceStore, recipe, area: Area = AREA) -> None:
+def build(store: PieceStore, recipe: SceneRecipe, area: Area = AREA) -> None:
     build_pieces(recipe, area, store, lambda fraction, stage: None)
 
 
-def count_writes(monkeypatch) -> list[str]:
+def count_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Record the kind of every piece that the builders write."""
     written = []
     for name, kind in (
@@ -42,7 +52,9 @@ def count_writes(monkeypatch) -> list[str]:
     ):
         real = getattr(scene_pieces, name)
 
-        def spy(*args, _real=real, _kind=kind, **kwargs):
+        def spy(
+            *args: object, _real: Callable[..., None] = real, _kind: str = kind, **kwargs: object
+        ) -> None:
             written.append(_kind)
             return _real(*args, **kwargs)
 

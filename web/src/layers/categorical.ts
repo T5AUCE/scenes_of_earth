@@ -770,9 +770,7 @@ async function fillCoastalGapsInSlices(
 }
 
 function fillWindow(radiusCells: number, widthM: number, heightM: number) {
-  // Invalid dimensions fall back to one metre so the window and the distances agree.
-  if (!Number.isFinite(widthM) || widthM <= 0) widthM = 1;
-  if (!Number.isFinite(heightM) || heightM <= 0) heightM = 1;
+  ({ widthM, heightM } = normalizeCellSize(widthM, heightM));
 
   const meanCell = (widthM + heightM) / 2;
   const maxDistance = radiusCells * meanCell;

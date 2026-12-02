@@ -7,12 +7,12 @@ import { convertValue } from "../../units";
 import { glslFloat } from "../gl";
 import { demFragmentShader } from "./draw";
 
-/** The opacity of a fully shown tier. */
+/** The opacity of a fully shown contour level. */
 export const CONTOUR_OPACITY = 0.55;
 export const MINOR_LINE_WIDTH_PX = 0.5;
 export const BOLD_LINE_WIDTH_PX = 1.1;
 
-/** The most tiers a ladder holds, which is the metres chain; the shader loops over all of them. */
+/** The most contour levels a unit offers; the shader loops over all of them. */
 export const MAX_TIERS = INTERVAL_CHAIN_M.length;
 
 // A terrace rim has a slope near zero, so this floor keeps its line while the bias exceeds a pixel.
@@ -38,7 +38,7 @@ export interface TierUniforms {
   entryZooms: readonly number[];
 }
 
-/** Lay the ladder's tiers out in the fixed-size arrays of the shader, coarsest first. */
+/** Lay contour levels out in the fixed-size arrays of the shader, coarsest first. */
 export function tierUniformsOf(ladder: ContourLadder, elevationUnit: string): TierUniforms {
   const metresPerUnit = convertValue(1, elevationUnit, "m");
   // Unused slots keep a positive step so the shader never divides by zero.
@@ -54,8 +54,8 @@ export function tierUniformsOf(ladder: ContourLadder, elevationUnit: string): Ti
 }
 
 /**
- * Fade every tier in over `FADE_SPAN_ZOOM` from its entry zoom, leaving unused slots at 0.
- * Returns whether any tier shows at the zoom.
+ * Fade every contour level in over `FADE_SPAN_ZOOM` from its entry zoom, leaving unused slots at 0.
+ * Returns whether any contour level shows at the zoom.
  */
 export function fillTierAlphas(
   alphas: Float32Array,
@@ -173,10 +173,10 @@ function bSplineWeights(fraction: number): [number[], number[]] {
 }
 
 /**
- * The coverage of the strongest tier at one pixel, from the height there and how many metres
+ * The coverage of the strongest contour level at one pixel, from the height there and how many metres
  * the height changes per device pixel, and the lowest and highest taps the surface was built from.
- * A tier only draws where its nearest level lies between those taps, so a near miss on one side
- * of a seam stays empty. The pixel ratio keeps the widths, the fade and the slope floor in
+ * A contour only draws where its nearest level lies between those taps, so a near miss on one side
+ * of a seam stays empty. The pixel ratio keeps the widths, the fade, and the slope floor in
  * CSS pixels.
  */
 export function contourCoverage(

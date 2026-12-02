@@ -1,4 +1,4 @@
-"""Area handling: validate drawn GeoJSON and bring shapes that cross 180 into one frame."""
+"""Validates drawn GeoJSON and moves shapes that cross 180 into one longitude frame."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,7 +34,7 @@ class Area:
 
     geom: object  # shapely (Multi)Polygon, EPSG:4326
     boundary: dict | None = None  # boundary row for named areas, None for drawn ones
-    display: object | None = None  # outline to draw, a little wider than the coast; None if uncut
+    display: object | None = None  # simplified outline to draw; None if uncut
     borders: object | None = None  # solid land borders as lines; None if uncut or a plain cut
     disputed: object | None = None  # borders along a disputed line; None if uncut or a plain cut
     land_version: str | None = None  # version of the land polygons the shape was cut to

@@ -1,4 +1,4 @@
-"""Write the pieces of a scene: the outline, static layers, series grids and yearly chunks.
+"""Write a scene's outline, static layers, series grids, and yearly chunks as pieces.
 
 Each function fills an empty directory, and the piece store publishes it whole. A piece
 carries its own sources and notices in piece.json, so it is attributed even when fetched alone.
@@ -69,67 +69,6 @@ def write_area_piece(temp_dir: Path, piece_id: str, area: Area, notices: list[st
     )
 
 
-def write_static_piece(
-    temp_dir: Path,
-    piece_id: str,
-    dataset: StaticDataset,
-    layer_plan: LayerPlan,
-    cache_dir: Path,
-    progress: LayerProgress,
-) -> None:
-    """Read a static layer and write its arrays, with its statistics in piece.json."""
-    arrays, result = read_static_dataset(dataset, layer_plan, cache_dir, progress)
-    root, layer_group = _create_store(temp_dir, dataset.id)
-    write_coordinates_and_mask(layer_group, layer_plan)
-    write_static_arrays(layer_group, dataset, layer_plan, arrays, result)
-
-    _finish_store(root, temp_dir, _static_sources(result, layer_plan))
-    _write_document(
-        temp_dir, {**_header("static", piece_id), **_layer_document(layer_plan), "result": result}
-    )
-
-
-def write_series_grid_piece(
-    temp_dir: Path, piece_id: str, dataset: SeriesDataset, layer_plan: LayerPlan
-) -> None:
-    """Write the cell coordinates and mask that every chunk of a series layer shares."""
-    root, layer_group = _create_store(temp_dir, dataset.id)
-    write_coordinates_and_mask(layer_group, layer_plan)
-    _finish_store(root, temp_dir, layer_plan.sources)
-    _write_document(temp_dir, {**_header("series-grid", piece_id), **_layer_document(layer_plan)})
-
-
-def write_chunk_piece(
-    temp_dir: Path,
-    piece_id: str,
-    dataset: SeriesDataset,
-    layer_plan: LayerPlan,
-    chunk: ChunkRecipe,
-    grid_piece_id: str,
-    progress: LayerProgress,
-) -> None:
-    """Read one year of a series layer and write its steps and their per-step statistics."""
-    chunk_plan = replace(layer_plan, steps=chunk.steps)
-    root, layer_group = _create_store(temp_dir, dataset.id)
-    write_time_coordinate(layer_group, chunk.steps)
-
-    steps, provenance = _write_steps(layer_group, dataset, chunk_plan, progress)
-    if dataset.fallback is not None:
-        _write_source_arrays(layer_group, provenance)
-
-    _finish_store(root, temp_dir, _chunk_sources(dataset, chunk_plan, provenance))
-    _write_document(
-        temp_dir,
-        {
-            **_header("chunk", piece_id),
-            "dataset": dataset.id,
-            "year": chunk.year,
-            "grid_piece": grid_piece_id,
-            "steps": steps,
-        },
-    )
-
-
 def _land_outline(area: Area) -> BaseGeometry:
     """The outline of an area cut to land, without parts smaller than OUTLINE_CELL_DEG.
 
@@ -193,6 +132,169 @@ def _segment_key(start: tuple[float, ...], end: tuple[float, ...]) -> tuple[tupl
     return tuple(sorted((start, end)))
 
 
+def write_static_piece(
+    temp_dir: Path,
+    piece_id: str,
+    dataset: StaticDataset,
+    layer_plan: LayerPlan,
+    cache_dir: Path,
+    progress: LayerProgress,
+) -> None:
+    """Read a static layer and write its arrays, with its statistics in piece.json."""
+    arrays, result = read_static_dataset(dataset, layer_plan, cache_dir, progress)
+    root, layer_group = _create_store(temp_dir, dataset.id)
+    write_coordinates_and_mask(layer_group, layer_plan)
+    write_static_arrays(layer_group, dataset, layer_plan, arrays, result)
+
+    _finish_store(root, temp_dir, _static_sources(result, layer_plan))
+    _write_document(
+        temp_dir, {**_header("static", piece_id), **_layer_document(layer_plan), "result": result}
+    )
+
+
+def _static_sources(result: JsonObject, layer_plan: LayerPlan) -> list[JsonObject]:
+    """The sources a static layer used, which a layer with regional sources reports itself."""
+    if "used_sources" in result:
+        return result["used_sources"] or layer_plan.sources[:1]
+
+    return layer_plan.sources
+
+
+def write_series_grid_piece(
+    temp_dir: Path, piece_id: str, dataset: SeriesDataset, layer_plan: LayerPlan
+) -> None:
+    """Write the cell coordinates and mask that every chunk of a series layer shares."""
+    root, layer_group = _create_store(temp_dir, dataset.id)
+    write_coordinates_and_mask(layer_group, layer_plan)
+    _finish_store(root, temp_dir, layer_plan.sources)
+    _write_document(temp_dir, {**_header("series-grid", piece_id), **_layer_document(layer_plan)})
+
+
+def write_chunk_piece(
+    temp_dir: Path,
+    piece_id: str,
+    dataset: SeriesDataset,
+    layer_plan: LayerPlan,
+    chunk: ChunkRecipe,
+    grid_piece_id: str,
+    progress: LayerProgress,
+) -> None:
+    """Read one year of a series layer and write its steps and their per-step statistics."""
+    chunk_plan = replace(layer_plan, steps=chunk.steps)
+    root, layer_group = _create_store(temp_dir, dataset.id)
+    write_time_coordinate(layer_group, chunk.steps)
+
+    steps, provenance = _write_steps(layer_group, dataset, chunk_plan, progress)
+    if dataset.fallback is not None:
+        _write_source_arrays(layer_group, provenance)
+
+    _finish_store(root, temp_dir, _chunk_sources(dataset, chunk_plan, provenance))
+    _write_document(
+        temp_dir,
+        {
+            **_header("chunk", piece_id),
+            "dataset": dataset.id,
+            "year": chunk.year,
+            "grid_piece": grid_piece_id,
+            "steps": steps,
+        },
+    )
+
+
+def _write_steps(
+    layer_group: zarr.Group, dataset: SeriesDataset, layer_plan: LayerPlan, progress: LayerProgress
+) -> tuple[list[JsonObject], Provenance]:
+    """Write the chunk's steps in batches; return each step's statistics and the provenance."""
+    steps = layer_plan.steps
+    spec = dataset.roles["value"]
+    area_mask = layer_plan.mask == MASK_INSIDE
+    stored_mask = layer_plan.mask != 0
+
+    series = create_time_array(layer_group, dataset, spec, layer_plan)
+    sketches = []
+    area_accumulator = AreaSeriesAccumulator(layer_plan.area_weights, dataset.fallback is not None)
+    provenance = Provenance(area_mask, stored_mask, len(steps))
+
+    with ThreadPoolExecutor(max_workers=choose_worker_count(layer_plan)) as executor:
+        for batch_start in range(0, len(steps), BATCH_SIZE):
+            batch_steps = steps[batch_start : batch_start + BATCH_SIZE]
+            raster_batch, filled_batch = read_batch(executor, dataset, layer_plan, batch_steps)
+
+            sketches += [step_sketch(raster, area_mask) for raster in raster_batch]
+            # Area means use decoded values before packing, so quantizing never shapes them.
+            area_accumulator.add(raster_batch, filled_batch)
+            provenance.add(batch_start, raster_batch, filled_batch)
+
+            batch_end = batch_start + len(batch_steps)
+            series[batch_start:batch_end] = encode_values(
+                np.where(stored_mask, raster_batch, np.nan),
+                spec.dtype,
+                spec.scale,
+                spec.offset,
+                spec.fill,
+            )
+            last_month = steps[batch_end - 1][:MONTH_LABEL_CHARS]
+            progress(batch_end / len(steps), f"{dataset.title} {last_month}")
+
+    return _step_documents(steps, sketches, area_accumulator.finish(), provenance), provenance
+
+
+def _step_documents(
+    steps: list[str], sketches: list[JsonObject], area_series: JsonObject, provenance: Provenance
+) -> list[JsonObject]:
+    """One document per step with its value statistics, area mean, and fallback flags."""
+    documents = []
+    for index, step in enumerate(steps):
+        document = {
+            "date": step,
+            **sketches[index],
+            "area_mean": area_series["values"][index],
+            "valid_fraction": area_series["valid_fraction"][index],
+            "filled_in_area": provenance.step_filled[index],
+            "filled_stored": provenance.step_filled_stored[index],
+        }
+        if "fallback_fraction" in area_series:
+            document["fallback_fraction"] = area_series["fallback_fraction"][index]
+
+        documents.append(document)
+
+    return documents
+
+
+def _write_source_arrays(layer_group: zarr.Group, provenance: Provenance) -> None:
+    """Write which source gave each cell's values, and the cells that lacked a value at times."""
+    write_array(
+        layer_group,
+        SOURCE_ROLE.name,
+        provenance.codes(),
+        ["lat", "lon"],
+        {
+            **role_attributes(SOURCE_ROLE),
+            "flag_values": [FROM_MAIN, FROM_FALLBACK, FROM_MAIN | FROM_FALLBACK],
+            "flag_meanings": "main fallback main_and_fallback",
+        },
+        SOURCE_ROLE.fill,
+    )
+    write_array(
+        layer_group,
+        GAPS_NAME,
+        provenance.gaps(),
+        ["lat", "lon"],
+        {"long_name": "1 where the cell had no value from either source in some step"},
+        0,
+    )
+
+
+def _chunk_sources(
+    dataset: SeriesDataset, layer_plan: LayerPlan, provenance: Provenance
+) -> list[JsonObject]:
+    """The sources of the chunk's values, with the fallback only when it gave a stored value."""
+    if provenance.fallback_used:
+        return [*layer_plan.sources, dataset.fallback.source]
+
+    return layer_plan.sources
+
+
 def _create_store(temp_dir: Path, dataset_id: str) -> tuple[zarr.Group, zarr.Group]:
     """The Zarr root of a piece, and the group of the layer inside it."""
     root = zarr.open_group(str(temp_dir / STORE_NAME), mode="w", zarr_format=3)
@@ -240,105 +342,3 @@ def _write_document(temp_dir: Path, document: JsonObject) -> None:
         raise RuntimeError("Invalid piece: " + "; ".join(problems))
 
     (temp_dir / DOCUMENT_NAME).write_text(json.dumps(document, indent=1), encoding="utf-8")
-
-
-def _write_steps(
-    layer_group: zarr.Group, dataset: SeriesDataset, layer_plan: LayerPlan, progress: LayerProgress
-) -> tuple[list[JsonObject], Provenance]:
-    """Write the chunk's steps in batches; return each step's statistics and the provenance."""
-    steps = layer_plan.steps
-    spec = dataset.roles["value"]
-    area_mask = layer_plan.mask == MASK_INSIDE
-    stored_mask = layer_plan.mask != 0
-
-    series = create_time_array(layer_group, dataset, spec, layer_plan)
-    sketches = []
-    area_accumulator = AreaSeriesAccumulator(layer_plan.area_weights, dataset.fallback is not None)
-    provenance = Provenance(area_mask, stored_mask, len(steps))
-
-    with ThreadPoolExecutor(max_workers=choose_worker_count(layer_plan)) as executor:
-        for batch_start in range(0, len(steps), BATCH_SIZE):
-            batch_steps = steps[batch_start : batch_start + BATCH_SIZE]
-            raster_batch, filled_batch = read_batch(executor, dataset, layer_plan, batch_steps)
-
-            sketches += [step_sketch(raster, area_mask) for raster in raster_batch]
-            # Area means use decoded values before packing, so quantizing never shapes them.
-            area_accumulator.add(raster_batch, filled_batch)
-            provenance.add(batch_start, raster_batch, filled_batch)
-
-            batch_end = batch_start + len(batch_steps)
-            series[batch_start:batch_end] = encode_values(
-                np.where(stored_mask, raster_batch, np.nan),
-                spec.dtype,
-                spec.scale,
-                spec.offset,
-                spec.fill,
-            )
-            last_month = steps[batch_end - 1][:MONTH_LABEL_CHARS]
-            progress(batch_end / len(steps), f"{dataset.title} {last_month}")
-
-    return _step_documents(steps, sketches, area_accumulator.finish(), provenance), provenance
-
-
-def _step_documents(
-    steps: list[str], sketches: list[JsonObject], area_series: JsonObject, provenance: Provenance
-) -> list[JsonObject]:
-    """One document per step with its value statistics, area mean and fallback flags."""
-    documents = []
-    for index, step in enumerate(steps):
-        document = {
-            "date": step,
-            **sketches[index],
-            "area_mean": area_series["values"][index],
-            "valid_fraction": area_series["valid_fraction"][index],
-            "filled_in_area": provenance.step_filled[index],
-            "filled_stored": provenance.step_filled_stored[index],
-        }
-        if "fallback_fraction" in area_series:
-            document["fallback_fraction"] = area_series["fallback_fraction"][index]
-
-        documents.append(document)
-
-    return documents
-
-
-def _write_source_arrays(layer_group: zarr.Group, provenance: Provenance) -> None:
-    """Write which source gave each cell's values, and the cells that lacked a value at times."""
-    write_array(
-        layer_group,
-        SOURCE_ROLE.name,
-        provenance.codes(),
-        ["lat", "lon"],
-        {
-            **role_attributes(SOURCE_ROLE),
-            "flag_values": [FROM_MAIN, FROM_FALLBACK, FROM_MAIN | FROM_FALLBACK],
-            "flag_meanings": "main fallback main_and_fallback",
-        },
-        SOURCE_ROLE.fill,
-    )
-    write_array(
-        layer_group,
-        GAPS_NAME,
-        provenance.gaps(),
-        ["lat", "lon"],
-        {"long_name": "1 where the cell had no value from either source in some step"},
-        0,
-    )
-
-
-def _static_sources(result: JsonObject, layer_plan: LayerPlan) -> list[JsonObject]:
-    """The sources a static layer used, which a layer with regional sources reports itself."""
-    if "used_sources" in result:
-        return result["used_sources"] or layer_plan.sources[:1]
-
-    return layer_plan.sources
-
-
-def _chunk_sources(
-    dataset: SeriesDataset, layer_plan: LayerPlan, provenance: Provenance
-) -> list[JsonObject]:
-    """The sources of the chunk's values, with the fallback only when it gave a stored value."""
-    if provenance.fallback_used:
-        return [*layer_plan.sources, dataset.fallback.source]
-
-    return layer_plan.sources

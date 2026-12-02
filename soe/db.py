@@ -1,4 +1,7 @@
-"""SQLite: boundaries, scene jobs, source revisions and land clips; one WAL connection per call."""
+"""SQLite database -- stores boundaries, scene jobs (single requests to build scenes alongside
+its progress record), and land clips (stored copies of an area's shape after being cut down to
+its land borders) in SQLite. One WAL connection is opened per call.
+"""
 
 import hashlib
 import json
@@ -17,8 +20,9 @@ Record = dict[str, Any]  # one table row as column -> value
 SearchFilter = tuple[str, list[SqlValue]]  # WHERE fragment on boundaries and its arguments
 BoundaryValues = tuple[SqlValue, ...]  # one boundaries row in INSERT_BOUNDARY column order
 PreviewWrite = tuple[str, str, str | None, str]  # id, preview, expected digest, new digest
-# Land clip, display outline, solid land borders and disputed land borders, as WKB.
-LandClipWkbs = tuple[bytes, bytes, bytes, bytes]
+LandClipWkbs = tuple[
+    bytes, bytes, bytes, bytes
+]  # clip, display, solid borders, and disputed borders
 
 BOUNDARY_NAMES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS boundary_names (
@@ -294,29 +298,16 @@ def _add_missing_columns(connection: sqlite3.Connection) -> None:
     """Databases created before a column was added to SCHEMA get it here."""
     scenes_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scenes)")}
     if "stage" not in scenes_columns:
-        try:
-            connection.execute("ALTER TABLE scenes ADD COLUMN stage TEXT")
-        except sqlite3.OperationalError as error:
-            # Another process added it between the check and the ALTER.
-            if "duplicate column" not in str(error):
-                raise
+        _add_column(connection, "ALTER TABLE scenes ADD COLUMN stage TEXT")
 
     boundaries_columns = {
         row["name"] for row in connection.execute("PRAGMA table_info(boundaries)")
     }
     if "preview_geojson" not in boundaries_columns:
-        try:
-            connection.execute("ALTER TABLE boundaries ADD COLUMN preview_geojson TEXT")
-        except sqlite3.OperationalError as error:
-            if "duplicate column" not in str(error):
-                raise
+        _add_column(connection, "ALTER TABLE boundaries ADD COLUMN preview_geojson TEXT")
 
     if "geom_digest" not in boundaries_columns:
-        try:
-            connection.execute("ALTER TABLE boundaries ADD COLUMN geom_digest TEXT")
-        except sqlite3.OperationalError as error:
-            if "duplicate column" not in str(error):
-                raise
+        _add_column(connection, "ALTER TABLE boundaries ADD COLUMN geom_digest TEXT")
 
     _ensure_boundary_search_columns(connection, boundaries_columns)
     _ensure_boundary_clip_columns(connection)
@@ -328,7 +319,7 @@ def _add_missing_columns(connection: sqlite3.Connection) -> None:
 def _ensure_boundary_search_columns(
     connection: sqlite3.Connection, boundaries_columns: set[str] | None = None
 ) -> None:
-    """Give a database created before local names, states and aliases existed their columns."""
+    """Give a database created before local names, states, and aliases existed their columns."""
     if boundaries_columns is None:
         boundaries_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(boundaries)")
@@ -336,11 +327,7 @@ def _ensure_boundary_search_columns(
 
     for column in ("name_local", "parent_name_local", "state_name", "aliases"):
         if column not in boundaries_columns:
-            try:
-                connection.execute(f"ALTER TABLE boundaries ADD COLUMN {column} TEXT")
-            except sqlite3.OperationalError as error:
-                if "duplicate column" not in str(error):
-                    raise
+            _add_column(connection, f"ALTER TABLE boundaries ADD COLUMN {column} TEXT")
 
 
 def _ensure_boundary_clip_columns(connection: sqlite3.Connection) -> None:
@@ -348,11 +335,7 @@ def _ensure_boundary_clip_columns(connection: sqlite3.Connection) -> None:
     existing = {row["name"] for row in connection.execute("PRAGMA table_info(boundaries)")}
     for column in ("has_maritime", "border_level"):
         if column not in existing:
-            try:
-                connection.execute(f"ALTER TABLE boundaries ADD COLUMN {column} INTEGER")
-            except sqlite3.OperationalError as error:
-                if "duplicate column" not in str(error):
-                    raise
+            _add_column(connection, f"ALTER TABLE boundaries ADD COLUMN {column} INTEGER")
 
 
 def _ensure_land_clips_method(connection: sqlite3.Connection) -> None:
@@ -374,11 +357,16 @@ def _ensure_land_clips_disputed(connection: sqlite3.Connection) -> None:
     if "disputed_wkb" in columns:
         return
 
+    _add_column(
+        connection, "ALTER TABLE land_clips ADD COLUMN disputed_wkb BLOB NOT NULL DEFAULT x''"
+    )
+
+
+def _add_column(connection: sqlite3.Connection, statement: str) -> None:
     try:
-        connection.execute(
-            "ALTER TABLE land_clips ADD COLUMN disputed_wkb BLOB NOT NULL DEFAULT x''"
-        )
+        connection.execute(statement)
     except sqlite3.OperationalError as error:
+        # Another process may add the column between the schema read and the ALTER.
         if "duplicate column" not in str(error):
             raise
 
@@ -393,11 +381,11 @@ def search_page(
 ) -> SearchResult:
     """Boundaries whose name matches `query`, then those inside an area the query names.
 
-    A name matches when it, a local name or an alias starts with the query or continues with
+    A name matches when it, a local name, or an alias starts with the query or continues with
     it at a word boundary. Countries also match their official long name under the same rules,
     after direct matches. A plain country ranks above its combined area, which shares its level
     but holds more cells. A sample country stays listed only while no imported country shares
-    its iso3. After the own-name hits come the areas inside a country, state or county that the
+    its iso3. After the own-name hits come the areas inside a country, state, or county that the
     query names, such as the municipalities of "Brazil", in alphabetical order.
 
     `level` is one of SEARCH_LEVELS. The total counts own-name hits only up to a cap.
@@ -487,7 +475,7 @@ def _parent_hits(
 def _parent_filter(
     connection: sqlite3.Connection, query: str, level: str | None
 ) -> SearchFilter | None:
-    """The areas inside any country, state or county that part of the query names, if any."""
+    """The areas inside any country, state, or county that part of the query names, if any."""
     if level == "adm0":
         return None
 
@@ -537,7 +525,7 @@ def _query_splits(query: str) -> list[tuple[str, str]]:
 
 
 def _find_parents(connection: sqlite3.Connection, parent_part: str) -> list[Record]:
-    """Countries, states and counties whose name starts with `parent_part`, largest first."""
+    """Countries, states, and counties whose name starts with `parent_part`, largest first."""
     if len(parent_part) < MIN_PARENT_QUERY_CHARS:
         return []
 
@@ -879,7 +867,7 @@ def _build_missing_boundary_depths(connection: sqlite3.Connection) -> None:
 
 
 def _refresh_boundary_depths(connection: sqlite3.Connection) -> None:
-    """Number each country's stored levels as ADM1, ADM2 and ADM3 by the levels it has."""
+    """Number each country's stored levels as ADM1, ADM2, and ADM3 by the levels it has."""
     marks = ", ".join("?" for _ in ADM_STORED_LEVELS)
     present: dict[str, set[str]] = {}
     for row in connection.execute(

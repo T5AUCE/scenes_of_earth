@@ -1,4 +1,4 @@
-"""API tests with FastAPI's TestClient and the synthetic source (no network)."""
+"""Test HTTP search, request validation, scene builds, and static file responses without network."""
 
 import asyncio
 import json

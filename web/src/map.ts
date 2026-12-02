@@ -23,7 +23,7 @@ const BASEMAP_STYLE = "https://tiles.openfreemap.org/styles/liberty";
 export const MAX_ZOOM = 24;
 // MapLibre draws the world 512 px wide at zoom 0. Exported for the cache-bound test.
 export const TILE_SIZE_PX = 512;
-// Extra workers let basemap, hillshade and contour tiles settle in parallel.
+// Extra workers let basemap, hillshade, and contour tiles load in parallel.
 const MAP_WORKER_COUNT = 3;
 let workersConfigured = false;
 

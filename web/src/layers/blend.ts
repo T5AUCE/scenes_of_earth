@@ -176,7 +176,7 @@ class Blend implements BlendView {
   }
 
   /**
-   * Warm the opening time so the flight never pays for its paint.
+   * Prepare the opening time so the flight never pays for its paint.
    * Playback keeps using prepare, so this never changes its contract.
    */
   async prepareEntry(time: string | null, signal?: AbortSignal): Promise<void> {
@@ -430,7 +430,7 @@ class Blend implements BlendView {
     this.fade.show(key, () => image);
   }
 
-  /** Paint both inputs through the shared sliced painter the entry warm-up uses. */
+  /** Paint both inputs through the shared sliced painter used to prepare scene entry. */
   private paintStepImage(
     values: Float32Array[],
     stops: number[][],
