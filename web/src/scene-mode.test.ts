@@ -22,17 +22,30 @@ import { BORDER_DISPUTED_ID, BORDER_LINE_ID, BORDER_SOURCE_ID } from "./layers/b
 import { INLAND_WATER_ID } from "./layers/geology-water.ts";
 import { currentScenePreload } from "./layers/tile-prefetch.ts";
 import { assertSameNode } from "./testing/dom-assert.ts";
-import {
-  createHarness,
-  DATA_IDS,
-  exitActiveHarness,
-  FEATURE,
-  MASK_ID,
-  resetHarness,
-  SCENE,
-} from "./testing/scene-mode-harness.ts";
 import type { TestMap } from "./testing/scene-mode-harness.ts";
 import type { Scene } from "./types.ts";
+
+// The shared harness omits mount arguments, so expose them only in this test module.
+const mountArgumentHooks = registerHooks({
+  load(url, context, next) {
+    const loaded = next(url, context);
+    if (!url.startsWith("data:text/javascript,")) return loaded;
+
+    const source = decodeURIComponent(url.slice("data:text/javascript,".length));
+    if (!source.includes("globalThis.sceneModeTest.onMount?.();")) return loaded;
+
+    return {
+      ...loaded,
+      source: source.replace(
+        "globalThis.sceneModeTest.onMount?.();",
+        "globalThis.sceneModeTest.onMount?.(slots);",
+      ),
+    };
+  },
+});
+const { createHarness, DATA_IDS, exitActiveHarness, FEATURE, MASK_ID, resetHarness, SCENE } =
+  await import("./testing/scene-mode-harness.ts");
+mountArgumentHooks.deregister();
 
 const FADE_ID = "soe-scene-fade";
 // Matches the second mask in scene-mode.ts, which the harness stub cannot import directly.
@@ -2968,6 +2981,60 @@ test("slow data and slow geometry each hold the curtain back", async () => {
   await settle();
 
   assert.ok(second.events.includes("curtain"));
+});
+
+test("the outline read starts before layer sources exist", () => {
+  const harness = createHarness();
+  const order: string[] = [];
+  const deferred = harness.geometry;
+  Object.defineProperty(harness, "geometry", {
+    get() {
+      order.push("geometry");
+
+      return deferred;
+    },
+    configurable: true,
+  });
+  (harness as unknown as Record<string, unknown>).onMount = () => {
+    order.push("mount");
+  };
+
+  harness.enter();
+
+  assert.deepEqual(order, ["geometry", "mount"]);
+});
+
+test("scene entry shares one outline read between the layer and the masks", async () => {
+  const harness = createHarness();
+  let geometryCalls = 0;
+  const deferred = harness.geometry;
+  let mountedOutline: unknown;
+  Object.assign(harness, {
+    onMount(slots: { outlineFeature?: unknown }) {
+      mountedOutline = slots.outlineFeature;
+    },
+  });
+
+  Object.defineProperty(harness, "geometry", {
+    get() {
+      geometryCalls += 1;
+
+      return deferred;
+    },
+    configurable: true,
+  });
+
+  harness.enter();
+
+  assert.equal(geometryCalls, 1);
+  assert.equal(mountedOutline, deferred.promise);
+
+  harness.data.resolve();
+  deferred.resolve(FEATURE);
+  await settle();
+
+  assert.equal(geometryCalls, 1);
+  assert.ok(harness.map.getLayer(MASK_ID));
 });
 
 test("delayed geometry holds the curtain through resize", async () => {

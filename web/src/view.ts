@@ -87,6 +87,8 @@ export interface SceneSlots {
    * whenever units change, including the restored choices of the initial load.
    */
   onUnits?(elevationUnit: string, displayUnits: Record<string, string>, layerIds: string[]): void;
+  /** The outline read started by scene entry, so the layer shares one fetch and retry policy. */
+  outlineFeature?: Promise<AreaFeature>;
 }
 
 /** Mount a scene and its controls, removing partial mounts if setup fails. */
@@ -103,6 +105,7 @@ export function mountScene(
     onCharts,
     onChartSync,
     onUnits,
+    outlineFeature,
   }: SceneSlots,
 ) {
   const box = makeHtmlElement("div", "", cards);
@@ -216,7 +219,7 @@ export function mountScene(
     });
 
     const shift = worldShift(scene.area.bbox);
-    addOutline(map, scene, shift, addNote, () => isMounted, display.outline);
+    addOutline(map, scene, shift, addNote, () => isMounted, display.outline, outlineFeature);
     addSlotAnchors(map);
     mounted.push(
       ...mountLayerViews(map, scene.layers, openPiece, shift, addNote, display, changeDisplay),
@@ -415,19 +418,26 @@ function addOutline(
   addNote: AddNote,
   isMounted: () => boolean,
   outline: OutlineState,
+  outlineFeature?: Promise<AreaFeature>,
 ) {
-  const href = scene.area.geometry_href;
-  const data = shift === 0 ? href : EMPTY_FEATURES;
-
-  map.addSource(OUTLINE_ID, { type: "geojson", data });
+  map.addSource(OUTLINE_ID, { type: "geojson", data: EMPTY_FEATURES });
   map.addLayer({ id: OUTLINE_ID, type: "line", source: OUTLINE_ID }, firstSymbolId(map));
   applyOutline(map, outline);
 
-  if (shift === 0) return;
+  // The parsed feature feeds MapLibre directly, so one helper read covers both shifts.
+  const loaded = outlineFeature ?? loadAreaFeature(scene.area.geometry_href);
 
-  showShiftedOutline(map, href, shift, isMounted).catch((error) =>
-    addNote(`Area outline: ${error.message}`),
-  );
+  void loaded
+    .then((feature) => {
+      if (!isMounted()) return;
+
+      if (shift === 0) {
+        void (map.getSource(OUTLINE_ID) as GeoJSONSource).setData(feature as GeoJsonData);
+      } else {
+        showShiftedOutline(map, feature, shift);
+      }
+    })
+    .catch((error) => addNote(`Area outline: ${(error as Error).message}`));
 }
 
 /**
@@ -460,18 +470,9 @@ function outlineChanged(next: OutlineState, previous: OutlineState): boolean {
   );
 }
 
-async function showShiftedOutline(
-  map: MapLibreMap,
-  geometryHref: string,
-  shift: number,
-  isMounted: () => boolean,
-) {
-  const loaded = await loadAreaFeature(geometryHref);
-
-  if (!isMounted()) return;
-
+function showShiftedOutline(map: MapLibreMap, feature: AreaFeature, shift: number) {
   void (map.getSource(OUTLINE_ID) as GeoJSONSource).setData(
-    shiftFeature(loaded, shift) as GeoJsonData,
+    shiftFeature(feature, shift) as GeoJsonData,
   );
 }
 

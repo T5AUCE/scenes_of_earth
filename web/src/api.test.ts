@@ -245,6 +245,194 @@ test("a failed geometry fetch warns once after three attempts with the request d
   assert.ok(!("status" in detail));
 });
 
+test("a failed fetch notes that no headers arrived", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("Failed to fetch");
+  });
+
+  const rejected = assert.rejects(
+    loadAreaFeature("/scenes/example/area.geojson"),
+    /Failed to fetch/,
+  );
+  await flushRetryDelays(context, 2);
+  await rejected;
+
+  const warned = console.warn as unknown as WarnMock;
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(detail.headers, "no headers yet");
+  assert.ok(!("headersMs" in detail));
+});
+
+test("a failed body read notes the headers time", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  context.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    json: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  }));
+
+  const rejected = assert.rejects(
+    loadAreaFeature("/scenes/example/area.geojson"),
+    /Failed to fetch/,
+  );
+  await flushRetryDelays(context, 2);
+  await rejected;
+
+  const warned = console.warn as unknown as WarnMock;
+  const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+  assert.equal(typeof detail.headersMs, "number");
+  assert.ok(!("headers" in detail));
+});
+
+test("the read deadline restarts after response headers arrive", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  const signals: AbortSignal[] = [];
+  const fetched = context.mock.method(
+    globalThis,
+    "fetch",
+    async (_url: string, init?: RequestInit) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      signals.push(signal);
+
+      await delayWithAbort(9 * 1000, signal);
+
+      return {
+        ok: true,
+        json: async () => {
+          await delayWithAbort(9 * 1000, signal);
+
+          return { type: "Feature" };
+        },
+      };
+    },
+  );
+
+  const loaded = loadAreaFeature("/scenes/example/area.geojson");
+
+  context.mock.timers.tick(9 * 1000);
+  await flush();
+  context.mock.timers.tick(9 * 1000);
+  await flush();
+
+  assert.deepEqual(await loaded, { type: "Feature" });
+  assert.equal(fetched.mock.callCount(), 1);
+  assert.equal(signals[0].aborted, false);
+
+  context.mock.timers.tick(30 * 1000);
+  await flush();
+
+  assert.equal(signals[0].aborted, false);
+  assert.equal(fetched.mock.callCount(), 1);
+});
+
+for (const phase of ["headers", "body"] as const) {
+  test(`the real deadline aborts three attempts stalled during ${phase}`, async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    context.mock.method(console, "warn", () => {});
+    const signals: AbortSignal[] = [];
+    let bodyReads = 0;
+    const fetched = context.mock.method(
+      globalThis,
+      "fetch",
+      async (_url: string, init?: RequestInit) => {
+        const signal = init?.signal;
+        assert.ok(signal);
+        signals.push(signal);
+
+        const stalled = new Promise<never>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        if (phase === "headers") return stalled;
+
+        await delayWithAbort(9 * 1000, signal);
+
+        return {
+          ok: true,
+          json: () => {
+            bodyReads += 1;
+
+            return stalled;
+          },
+        };
+      },
+    );
+
+    const rejected = assert.rejects(loadAreaFeature("/scenes/example/area.geojson"), {
+      name: "TimeoutError",
+    });
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      assert.equal(fetched.mock.callCount(), attempt);
+      const signal = signals[attempt - 1];
+
+      if (phase === "body") {
+        context.mock.timers.tick(9 * 1000);
+        await flush();
+      }
+
+      assert.equal(bodyReads, phase === "body" ? attempt : 0);
+      context.mock.timers.tick(10 * 1000 - 1);
+      await flush();
+
+      assert.equal(signal.aborted, false);
+      assert.equal(fetched.mock.callCount(), attempt);
+
+      context.mock.timers.tick(1);
+      await flush();
+
+      assert.equal(signal.aborted, true);
+      assert.equal(signal.reason.name, "TimeoutError");
+      assert.equal(fetched.mock.callCount(), attempt);
+
+      if (attempt < 3) await flushRetryDelays(context, 1);
+    }
+
+    await rejected;
+    context.mock.timers.tick(30 * 1000);
+    await flush();
+
+    assert.equal(fetched.mock.callCount(), 3);
+    assert.equal(new Set(signals).size, 3);
+    const warned = console.warn as unknown as WarnMock;
+
+    assert.equal(warned.mock.callCount(), 1);
+    const detail = warned.mock.calls[0].arguments[1] as WarnDetail;
+
+    assert.equal(detail.attempts, 3);
+    assert.equal(detail.timeout, true);
+  });
+}
+
+function delayWithAbort(ms: number, signal: AbortSignal | null | undefined) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException("The operation timed out.", "TimeoutError"));
+
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("The operation timed out.", "TimeoutError"));
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 test("a failed read retries and then succeeds", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
@@ -653,6 +841,8 @@ interface WarnDetail {
   attempts: number;
   status?: number;
   timeout?: boolean;
+  headersMs?: number;
+  headers?: string;
 }
 
 interface WarnMock {

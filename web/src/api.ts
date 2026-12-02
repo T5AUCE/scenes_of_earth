@@ -126,11 +126,13 @@ async function request<T>(
   const attempts = (init?.method ?? "GET") === "GET" ? READ_ATTEMPTS : 1;
 
   for (let attempt = 1; ; attempt++) {
+    const timing: { headersMs?: number } = {};
+
     try {
-      return await requestOnce<T>(url, init, timeoutMs);
+      return await requestOnce<T>(url, init, timeoutMs, timing);
     } catch (error) {
       if (attempt >= attempts || !isRetryableReadError(error)) {
-        logFailedRead(url, phase, startedMs, error, attempt);
+        logFailedRead(url, phase, startedMs, error, attempt, timing.headersMs);
         throw error;
       }
     }
@@ -139,10 +141,16 @@ async function request<T>(
   }
 }
 
-async function requestOnce<T>(url: string, init: RequestInit | undefined, timeoutMs: number) {
+async function requestOnce<T>(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  timing: { headersMs?: number },
+) {
+  const attemptStartedMs = performance.now();
   const controller = new AbortController();
   const callerSignal = init?.signal;
-  const timeout = setTimeout(() => controller.abort(timeoutError()), timeoutMs);
+  let timeout = setTimeout(() => controller.abort(timeoutError()), timeoutMs);
   const forwardAbort = () => controller.abort(callerSignal?.reason);
 
   if (callerSignal?.aborted) controller.abort(callerSignal.reason);
@@ -150,6 +158,11 @@ async function requestOnce<T>(url: string, init: RequestInit | undefined, timeou
 
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
+    // Headers arrived, so the body gets its own deadline apart from queueing and headers.
+    timing.headersMs = Math.round(performance.now() - attemptStartedMs);
+    clearTimeout(timeout);
+    timeout = setTimeout(() => controller.abort(timeoutError()), timeoutMs);
+
     if (!response.ok) throw await apiErrorFrom(response);
 
     return (await response.json()) as T;
@@ -185,6 +198,7 @@ function logFailedRead(
   startedMs: number,
   error: unknown,
   attempts: number,
+  headersMs?: number,
 ) {
   const failure = error as Error;
   // Cancellation follows a newer request, so it never counts as a failed read.
@@ -206,6 +220,8 @@ function logFailedRead(
     ...(status === undefined ? {} : { status }),
     attempts,
     ...(timedOut ? { timeout: true } : {}),
+    // The headers time names the slow phase, while its absence says the wait stalled first.
+    ...(headersMs === undefined ? { headers: "no headers yet" } : { headersMs }),
   });
 }
 

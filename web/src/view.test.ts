@@ -30,6 +30,7 @@ interface ViewTestState {
   readyGates: Map<string, ReadyGate>;
   currentTime: string | null;
   areaDocuments: Record<string, unknown>;
+  areaReads: string[];
   createView(context: {
     layer: { id: string; time: unknown };
     map?: { addLayer: (spec: { id: string }, beforeId?: string) => void };
@@ -77,6 +78,7 @@ function freshState(): ViewTestState {
     readyGates: new Map(),
     currentTime: null,
     areaDocuments: {},
+    areaReads: [],
     createView(context: {
       layer: { id: string; time: unknown };
       map?: { addLayer: (spec: { id: string }, beforeId?: string) => void };
@@ -154,7 +156,9 @@ const hooks = registerHooks({
     if (context.parentURL !== viewUrl) return next(specifier, context);
     if (specifier === "./api") {
       const stub =
-        "export const loadAreaFeature = async (href) => globalThis.viewTest.areaDocuments[href] ?? {};";
+        "export const loadAreaFeature = async (href) => {"
+        + " globalThis.viewTest.areaReads.push(href);"
+        + " return globalThis.viewTest.areaDocuments[href] ?? {}; };";
       return { url: `data:text/javascript,${stub}`, shortCircuit: true };
     }
     if (specifier === "./data") {
@@ -367,18 +371,87 @@ test("the outline layer paints the linked colour and width and hides when linked
   mounted.unmount();
 });
 
-test("the fallback outline draws the area geometry", () => {
-  const outlineData = (map: ReturnType<typeof fakeMap>) =>
-    (map.getSource("soe-area-outline") as { data: string }).data;
+test("the fallback outline draws the parsed area feature", async () => {
+  const area = {
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const { mounted, map } = mountTwoLayers(true, [], "", {}, { "area.geojson": area });
 
-  const { mounted, map } = mountTwoLayers();
+  await settle();
+  await settle();
 
-  assert.equal(outlineData(map), "area.geojson");
+  const data = (map.getSource("soe-area-outline") as { data: typeof area }).data;
+
+  assert.deepEqual(data, area);
+  assert.deepEqual((globalThis.viewTest as ViewTestState).areaReads, ["area.geojson"]);
 
   mounted.unmount();
 });
 
-test("a shifted scene draws the area outline one world west", async () => {
+test("a provided outline feature is reused without another helper read", async () => {
+  const provided = {
+    type: "Feature",
+    properties: { name: "provided" },
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [0, 0],
+          [2, 0],
+          [2, 2],
+          [0, 0],
+        ],
+      ],
+    },
+  };
+  const other = {
+    type: "Feature",
+    properties: { name: "other" },
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [10, 10],
+          [11, 10],
+          [11, 11],
+          [10, 10],
+        ],
+      ],
+    },
+  };
+  const { mounted, map } = mountTwoLayers(
+    true,
+    [],
+    "",
+    {},
+    { "area.geojson": other },
+    Promise.resolve(provided),
+  );
+
+  await settle();
+  await settle();
+
+  const data = (map.getSource("soe-area-outline") as { data: typeof provided }).data;
+
+  assert.deepEqual(data, provided);
+  assert.deepEqual((globalThis.viewTest as ViewTestState).areaReads, []);
+
+  mounted.unmount();
+});
+
+test("a shifted scene reuses the provided outline without another helper read", async () => {
   const area = {
     type: "Feature",
     properties: { border_runs: [[0, 0, 1, 0]] },
@@ -399,7 +472,8 @@ test("a shifted scene draws the area outline one world west", async () => {
     [],
     "",
     { bbox: [176, -20, 190, -15] },
-    { "area.geojson": area },
+    {},
+    Promise.resolve(area),
   );
 
   await settle();
@@ -416,6 +490,8 @@ test("a shifted scene draws the area outline one world west", async () => {
     ],
   ]);
   assert.deepEqual(data.properties, area.properties);
+  assert.deepEqual((globalThis.viewTest as ViewTestState).areaReads, []);
+  assert.deepEqual(area.geometry.coordinates[0][0], [179, 0]);
 
   mounted.unmount();
 });
@@ -515,6 +591,7 @@ function mountTwoLayers(
   outline = "",
   areaPatch: Partial<Scene["area"]> = {},
   areaDocuments: Record<string, unknown> = {},
+  outlineFeature?: Promise<unknown>,
 ) {
   installBrowser();
 
@@ -545,6 +622,7 @@ function mountTwoLayers(
     },
     onTime() {},
     onDisplay() {},
+    ...(outlineFeature === undefined ? {} : { outlineFeature: outlineFeature as never }),
   });
 
   return { mounted, map };

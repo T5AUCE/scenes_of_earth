@@ -174,6 +174,9 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
 
     entryPanel = buildPanel;
 
+    // The outline read starts before layer sources exist, so it never queues behind them.
+    const outlineFeature = loadAreaFeature(scene.area.geometry_href);
+
     const cards = openColumn(scene, entry);
     const clock = createSceneClock(targetOf(scene));
 
@@ -199,6 +202,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
       cards,
       timeBar: roots.timeBar,
       display,
+      outlineFeature,
       onDisplay: (params) => clock.setDisplay(params),
       onCharts: (token) => clock.setCharts(token),
       onChartSync: (notice) => {
@@ -234,7 +238,15 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     clock.markEntered();
 
     lockEntry();
-    current = startScene(scene, mounted, panel, clock, flags, () => leave(entry !== "replace"));
+    current = startScene(
+      scene,
+      mounted,
+      panel,
+      clock,
+      flags,
+      () => leave(entry !== "replace"),
+      outlineFeature,
+    );
 
     const initialIds = pendingLayerIds[0];
 
@@ -343,6 +355,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     clock: SceneClock,
     flags: GestureQualityFlags,
     leaveScene: () => void,
+    outlineFeature: Promise<AreaFeature>,
   ): ActiveScene {
     const dataLayers = new SceneDataLayers(map, [...mounted.layerIds, OUTLINE_ID]);
     const symbolBaseline = snapshotBasemapSymbols(map, new Set(sceneLayerIds));
@@ -524,8 +537,9 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
         else signal.addEventListener("abort", () => resolve(null), { once: true });
       });
 
-      const loaded = loadAreaFeature(scene.area.geometry_href).catch((error) => {
-        throw new Error(`Area outline: ${error.message}`);
+      // The outline read started before layer sources exist, so the masks reuse the same fetch.
+      const loaded = outlineFeature.catch((error) => {
+        throw new Error(`Area outline: ${(error as Error).message}`);
       });
       const feature = await Promise.race([loaded, aborted]);
       if (feature === null || signal.aborted) return;
