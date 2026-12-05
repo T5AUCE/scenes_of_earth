@@ -496,6 +496,27 @@ test("a shifted scene reuses the provided outline without another helper read", 
   mounted.unmount();
 });
 
+test("linked markers resolve against the scene bbox and ride the link", async () => {
+  const { formatDisplayParams } = await import("./display-state.ts");
+
+  const inside = mountTwoLayers(true, [], "", {}, {}, undefined, "0:0");
+
+  assert.deepEqual(inside.mounted.store.getSnapshot().display.markers, [
+    { lat: 0, lng: 0, label: "" },
+  ]);
+  assert.ok(
+    formatDisplayParams(inside.mounted.store.getSnapshot().display, []).includes("&markers=0:0"),
+  );
+
+  inside.mounted.unmount();
+
+  const outside = mountTwoLayers(true, [], "", {}, {}, undefined, "10:10");
+
+  assert.deepEqual(outside.mounted.store.getSnapshot().display.markers, []);
+
+  outside.mounted.unmount();
+});
+
 test("an outline display change repaints the map and remembers the choice", () => {
   const { mounted, map } = mountTwoLayers();
 
@@ -592,6 +613,7 @@ function mountTwoLayers(
   areaPatch: Partial<Scene["area"]> = {},
   areaDocuments: Record<string, unknown> = {},
   outlineFeature?: Promise<unknown>,
+  markers = "",
 ) {
   installBrowser();
 
@@ -619,6 +641,7 @@ function mountTwoLayers(
       units: "",
       outline,
       charts: "",
+      markers,
     },
     onTime() {},
     onDisplay() {},

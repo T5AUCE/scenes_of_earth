@@ -1,19 +1,25 @@
 /** Combine terrain shading with contours and adapt relief strength to colour fills. */
 import type { Map as MapLibreMap } from "maplibre-gl";
 
+import { readMask } from "../data";
 import { addContourLineLayer, type ContourLineHandle } from "../gpu/dem/contour-layer";
+import { DEFAULT_BLEND_WINDOW, demLevels } from "../gpu/dem/plan";
 import { addReliefLayer, type ReliefHandle } from "../gpu/dem/relief-layer";
+import { DemSampler } from "../gpu/dem/sampler";
+import { areaCell, lazyRead } from "../layer-readout";
 import { CONTOUR_COLORS, contourColor, DEFAULT_CONTOUR_COLOR } from "../render/palettes";
 import type {
   LayerContext,
   LayerControl,
   LayerMenu,
+  LayerReading,
   LayerView,
   Part,
+  ReadoutOptions,
   TerrainStats,
   UnitsMenu,
 } from "../types";
-import { displayUnitFor, isUnitFor, unitOptions } from "../units";
+import { displayUnitFor, formatValue, isUnitFor, unitOptions } from "../units";
 import {
   cappedDemMaxZoom,
   ContourLabels,
@@ -31,6 +37,10 @@ export const RELIEF_STRENGTH = { min: 0, max: 5, step: 0.1, initial: 2 };
 const COLOUR_UNDER_FACTOR = 0.75;
 // One transient or missing tile must not warn while the rest of the terrain can still draw.
 const TILE_FAILURES_BEFORE_WARNING = 3;
+// Heights come in whole metres on a map that draws contours, so a decimal would suggest accuracy.
+const ELEVATION_DECIMALS = 0;
+const LOADING_TEXT = "Loading";
+const NO_DATA_TEXT = "No data";
 
 type TileCoordinates = { z: number; x: number; y: number };
 
@@ -73,6 +83,21 @@ export function createTerrainView(context: LayerContext): TerrainView {
 
   const dem = sharedDemSource(tiles);
   const id = `${layer.id}-relief`;
+  const maxZoom = cappedDemMaxZoom(tiles.maxzoom);
+  // The level the map fits at, which the draw refits like the shading does, so readouts match it.
+  let fitLevel = demLevelOf(map.getZoom(), maxZoom);
+  const areaMask = lazyRead(() =>
+    context.openPiece(layer.data.href).then((opened) => readMask(opened, layer)),
+  );
+  const waitingReaders = new Set<() => void>();
+  const sampler = new DemSampler({
+    tileUrl: tiles.url,
+    onArrive: () => {
+      const readers = [...waitingReaders];
+      waitingReaders.clear();
+      for (const readRetry of readers) readRetry();
+    },
+  });
   let contourLines: ContourLineHandle | undefined;
   const shading: ReliefShading = gpuShading(
     addReliefLayer(
@@ -82,7 +107,7 @@ export function createTerrainView(context: LayerContext): TerrainView {
         tileUrl: tiles.url,
         bbox: layer.grid.bbox,
         shift: context.shift,
-        maxZoom: cappedDemMaxZoom(tiles.maxzoom),
+        maxZoom,
         fitZoom: map.getZoom(),
         strength: RELIEF_STRENGTH.initial,
         onFail: (error) => report(error),
@@ -91,6 +116,9 @@ export function createTerrainView(context: LayerContext): TerrainView {
     ),
     () => contourLines,
     addTerrainCredit(map, `${layer.id}-credit`, tiles.source.attribution, slots.shade),
+    (zoom) => {
+      fitLevel = demLevelOf(zoom, maxZoom);
+    },
   );
 
   const preload = currentScenePreload();
@@ -121,11 +149,7 @@ export function createTerrainView(context: LayerContext): TerrainView {
 
     // The GPU pool decodes the elevation tiles, so the warmer only fills the HTTP cache.
     preload?.add(
-      demPreloadSource({
-        template: tiles.url,
-        maxzoom: cappedDemMaxZoom(tiles.maxzoom),
-        bbox: layer.grid.bbox,
-      }),
+      demPreloadSource({ template: tiles.url, maxzoom: maxZoom, bbox: layer.grid.bbox }),
     );
     contourLabels = new ContourLabels(context, dem, tiles, stats as TerrainStats);
 
@@ -144,7 +168,7 @@ export function createTerrainView(context: LayerContext): TerrainView {
         tileUrl: tiles.url,
         bbox: layer.grid.bbox,
         shift: context.shift,
-        maxZoom: cappedDemMaxZoom(tiles.maxzoom),
+        maxZoom,
         fitZoom: map.getZoom(),
         ladder: overlay.ladder,
         elevationUnit,
@@ -196,6 +220,27 @@ export function createTerrainView(context: LayerContext): TerrainView {
       };
     }
 
+    const reading: LayerReading = { title: layer.title, text: "", unit: "", sourceNote: null };
+    const readElevation = (
+      lng: number,
+      lat: number,
+      options?: ReadoutOptions,
+    ): LayerReading | null => {
+      const cell = areaCell(layer.grid, context.shift, lng, lat, areaMask(options?.onReady));
+      if (cell === null) return null;
+
+      const zoom =
+        options?.detail === "finest"
+          ? maxZoom
+          : demLevels(map.getZoom(), fitLevel, maxZoom, DEFAULT_BLEND_WINDOW).sharp;
+      const height = sampler.sample(zoom, lng - context.shift, lat);
+
+      if (height === null && options?.onReady) waitingReaders.add(options.onReady);
+      reading.text = readingText(height, layer.units, elevationUnit);
+      reading.unit = height === null || Number.isNaN(height) ? "" : elevationUnit;
+
+      return reading;
+    };
     const prepareGpu = shading.prepare;
     // The registry fills only after the terrain mounts, so a failed setup never forwards zooms.
     liveTerrainBases.set(shading, map);
@@ -217,6 +262,7 @@ export function createTerrainView(context: LayerContext): TerrainView {
         shading.setBaseZoom(zoom);
       },
       prepareEntry: (_time, signal) => waitForPinnedTiles(map, prepareGpu, signal),
+      readout: readElevation,
       legend: () => overlay.legend,
       destroy: () => {
         try {
@@ -225,6 +271,8 @@ export function createTerrainView(context: LayerContext): TerrainView {
           overlay.destroy();
         } finally {
           liveTerrainBases.delete(shading);
+          waitingReaders.clear();
+          sampler.destroy();
           shading.destroy();
         }
       },
@@ -237,6 +285,7 @@ export function createTerrainView(context: LayerContext): TerrainView {
       preload?.remove(DEM_PRELOAD_ID);
     } finally {
       liveTerrainBases.delete(shading);
+      sampler.destroy();
       shading.destroy();
     }
 
@@ -249,10 +298,12 @@ function gpuShading(
   relief: ReliefHandle,
   contourLines: () => ContourLineHandle | undefined,
   removeCredit: () => void,
+  onBaseZoom: (zoom: number) => void,
 ): ReliefShading {
   return {
     setStrength: (strength) => relief.setStrength(strength),
     setBaseZoom: (zoom) => {
+      onBaseZoom(zoom);
       relief.setBaseZoom(zoom);
       contourLines()?.setBaseZoom(zoom);
     },
@@ -268,6 +319,18 @@ function gpuShading(
       removeCredit();
     },
   };
+}
+
+// The level the draw fits at, which is the floor of the zoom within the tile range.
+function demLevelOf(zoom: number, maxZoom: number): number {
+  return Math.min(Math.max(Math.floor(zoom), 0), maxZoom);
+}
+
+function readingText(height: number | null, nativeUnits: string, displayUnit: string): string {
+  if (height === null) return LOADING_TEXT;
+  if (Number.isNaN(height)) return NO_DATA_TEXT;
+
+  return formatValue(height, nativeUnits, displayUnit, ELEVATION_DECIMALS);
 }
 
 /**

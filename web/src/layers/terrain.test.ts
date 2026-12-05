@@ -27,6 +27,24 @@ const mockModules = {
       destroy() {},
     };
   `,
+  "../gpu/dem/sampler": `
+    export class DemSampler {
+      calls = [];
+      isDestroyed = false;
+      constructor(options) {
+        this.options = options;
+        globalThis.demSampler = this;
+      }
+      sample(zoom, lng, lat) {
+        this.calls.push({ zoom, lng, lat });
+        return globalThis.demHeight;
+      }
+      destroy() {
+        this.isDestroyed = true;
+      }
+    }
+  `,
+  "../data": `export const readMask = async () => globalThis.demMask ?? Uint8Array.of(1, 1, 1, 1);`,
   "./contour-labels": `
     export const stripWorkerErrorPrefix = (message) => message?.startsWith("Error: ")
       ? message.slice("Error: ".length) : message;
@@ -572,8 +590,11 @@ function createTestTerrainView(map: ReturnType<typeof terrainMap>["map"]) {
   return createTerrainView({
     map,
     store: Promise.resolve({}),
+    openPiece: async () => ({}),
     layer: {
       id: "terrain",
+      data: { href: "terrain.zarr" },
+      mask: { path: "mask", cells_inside: 4 },
       title: "Terrain",
       units: "m",
       grid: { bbox: [0, 0, 1, 1], res: 1, nx: 2, ny: 2 },
@@ -761,3 +782,151 @@ function gpuTerrain(t: TestContext, steps: { relief: () => boolean; lines: () =>
 
   return { ...rest, map, view, zooms, emit };
 }
+
+type FakeSampler = {
+  calls: { zoom: number; lng: number; lat: number }[];
+  isDestroyed: boolean;
+  options: { onArrive(): void };
+};
+
+function fakeSampler() {
+  return (globalThis as unknown as { demSampler: FakeSampler }).demSampler;
+}
+
+// The first read starts the lazy area mask, which later reads then find loaded.
+async function primeMask(view: ReturnType<typeof createTestTerrainView>) {
+  view.readout!(0.5, 0.5);
+  await new Promise((resolve) => setImmediate(resolve));
+  fakeSampler().calls.length = 0;
+}
+
+function setDemHeight(height: number | null) {
+  (globalThis as unknown as { demHeight: number | null }).demHeight = height;
+}
+
+test("the terrain readout gives the height in the display unit at the drawn zoom", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  setDemHeight(0);
+  await primeMask(view);
+  setDemHeight(1234.4);
+
+  assert.deepEqual(view.readout!(0.5, 0.5), {
+    title: "Terrain",
+    text: "1,234",
+    unit: "m",
+    sourceNote: null,
+  });
+  // The fixture map zooms to 8, and the sampler gets the longitude without the world shift.
+  assert.deepEqual(fakeSampler().calls, [{ zoom: 8, lng: 0.5, lat: 0.5 }]);
+});
+
+test("the terrain readout at the finest detail uses the capped tile zoom", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  setDemHeight(0);
+  await primeMask(view);
+  setDemHeight(10);
+
+  view.readout!(0.5, 0.5, { detail: "finest" });
+
+  assert.equal(fakeSampler().calls[0].zoom, 11);
+});
+
+test("the terrain readout follows the base refit for its drawn zoom", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  setDemHeight(0);
+  await primeMask(view);
+  setDemHeight(10);
+  view.setBaseZoom(9);
+
+  // The map is at zoom 8 but the draw never goes below the fitted level 9.
+  view.readout!(0.5, 0.5);
+
+  assert.equal(fakeSampler().calls[0].zoom, 9);
+});
+
+test("the terrain readout is empty outside the grid", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  setDemHeight(0);
+  await primeMask(view);
+  setDemHeight(10);
+
+  assert.equal(view.readout!(5, 5), null);
+  assert.deepEqual(fakeSampler().calls, []);
+});
+
+test("a pending terrain readout says Loading and calls back once when the tile arrives", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  setDemHeight(0);
+  await primeMask(view);
+  let readyCalls = 0;
+  const onReady = () => readyCalls++;
+  setDemHeight(null);
+
+  assert.equal(view.readout!(0.5, 0.5, { onReady })?.text, "Loading");
+  assert.equal(view.readout!(0.6, 0.5, { onReady })?.unit, "");
+
+  fakeSampler().options.onArrive();
+  fakeSampler().options.onArrive();
+
+  assert.equal(readyCalls, 1);
+});
+
+test("a terrain readout without a tile says No data", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  setDemHeight(0);
+  await primeMask(view);
+  setDemHeight(Number.NaN);
+
+  const reading = view.readout!(0.5, 0.5);
+
+  assert.equal(reading?.text, "No data");
+  assert.equal(reading?.unit, "");
+});
+
+test("the terrain readout is empty outside the outline without a tile request", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  (globalThis as { demMask?: Uint8Array }).demMask = Uint8Array.of(1, 0, 1, 1);
+  setDemHeight(10);
+
+  try {
+    await primeMask(view);
+
+    assert.equal(view.readout!(0.75, 0.75), null);
+    assert.deepEqual(fakeSampler().calls, []);
+    assert.equal(view.readout!(0.25, 0.75)?.text, "10");
+  } finally {
+    Reflect.deleteProperty(globalThis, "demMask");
+  }
+});
+
+test("the terrain readout waits for the area mask and calls back when it loads", async () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+  let readyCalls = 0;
+  const onReady = () => readyCalls++;
+  setDemHeight(10);
+
+  assert.equal(view.readout!(0.5, 0.5, { onReady }), null);
+  assert.equal(readyCalls, 0);
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(readyCalls, 1);
+  assert.equal(view.readout!(0.5, 0.5, { onReady })?.text, "10");
+});
+
+test("destroying a terrain view stops its elevation sampler", () => {
+  const { map } = terrainMap();
+  const view = createTestTerrainView(map);
+
+  view.destroy();
+
+  assert.equal(fakeSampler().isDestroyed, true);
+});

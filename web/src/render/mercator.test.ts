@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   crossSampleTable,
+  gridCell,
   imageCorners,
   mercY,
   sampleTable,
@@ -171,4 +172,87 @@ test("a cross table footprint reaches the other grid from a pixel whose centre i
   assert.equal(cross.src[0], -1);
   assert.equal(cross.footprint!.columnEdges[0], 0);
   assert.ok(Math.abs(cross.footprint!.columnEdges[1] - 0.2 / 0.925) < 1e-9);
+});
+
+test("a position finds its row from the north and its column from the west", () => {
+  const grid = gridOf([10, 0, 14, 2], 4, 2);
+
+  assert.equal(gridCell(grid, 0, 10.5, 1.5), 0);
+  assert.equal(gridCell(grid, 0, 13.5, 1.5), 3);
+  assert.equal(gridCell(grid, 0, 10.5, 0.5), 4);
+  assert.equal(gridCell(grid, 0, 13.5, 0.5), 7);
+});
+
+test("the grid edges count as inside and anything beyond them does not", () => {
+  const grid = gridOf([10, 0, 14, 2], 4, 2);
+
+  assert.equal(gridCell(grid, 0, 10, 2), 0);
+  assert.equal(gridCell(grid, 0, 14, 0), 7);
+  assert.equal(gridCell(grid, 0, 9.99, 1), null);
+  assert.equal(gridCell(grid, 0, 14.01, 1), null);
+  assert.equal(gridCell(grid, 0, 12, 2.01), null);
+  assert.equal(gridCell(grid, 0, 12, -0.01), null);
+  assert.equal(gridCell(grid, 0, Number.NaN, 1), null);
+});
+
+test("a grid east of 180 is found at its own longitudes and in the world copy to the west", () => {
+  const grid = gridOf([178, -20, 184, -18], 6, 2);
+
+  assert.equal(gridCell(grid, 0, 183.5, -18.5), 5);
+  assert.equal(gridCell(grid, 0, -176.5, -18.5), 5);
+  assert.equal(gridCell(grid, 0, -176.5, -19.5), 11);
+  assert.equal(gridCell(grid, 0, -175.5, -18.5), null);
+});
+
+test("a shifted world reads the longitudes its images are drawn at", () => {
+  const bbox: [number, number, number, number] = [182, -20, 188, -18];
+  const shift = worldShift(bbox);
+  const grid = gridOf(bbox, 6, 2);
+
+  assert.equal(shift, -360);
+  assert.equal(gridCell(grid, shift, -173.5, -18.5), 4);
+  assert.equal(gridCell(grid, shift, 182.5, -18.5), 0);
+  assert.equal(gridCell(grid, shift, 1000, -18.5), null);
+});
+
+test("a whole-world grid wraps any longitude into a column", () => {
+  const grid = gridOf([-180, -90, 180, 90], 360, 180);
+
+  assert.equal(gridCell(grid, 0, -179.5, 89.5), 0);
+  assert.equal(gridCell(grid, 0, 180.5, 89.5), 0);
+  assert.equal(gridCell(grid, 0, 539.5, 89.5), 359);
+});
+
+test("fractional bbox edges count as inside in every world copy", () => {
+  const bbox: [number, number, number, number] = [33.8, -5, 42.1, 5];
+  const grid = gridOf(bbox, 2, 2);
+
+  assert.equal(gridCell(grid, 0, 42.1, -5), 3);
+  assert.equal(gridCell(grid, 0, 33.8, 5), 0);
+  assert.equal(gridCell(grid, 0, 42.1 - 360, -5), 3);
+  assert.equal(gridCell(grid, 0, 33.8 + 360, 5), 0);
+  assert.equal(gridCell(grid, 0, 42.2, 0), null);
+  assert.equal(gridCell(grid, 0, 33.7, 0), null);
+});
+
+test("a fractional bbox edge reached through a world shift still counts as inside", () => {
+  const bbox: [number, number, number, number] = [182.3, -20.1, 188.7, -18.2];
+  const shift = worldShift(bbox);
+  const grid = gridOf(bbox, 4, 3);
+
+  assert.equal(gridCell(grid, shift, 188.7 + shift, -20.1), 11);
+  assert.equal(gridCell(grid, shift, 182.3 + shift, -18.2), 0);
+  assert.equal(gridCell(grid, shift, 188.8 + shift, -19), null);
+});
+
+test("a position on an internal cell boundary belongs to the cell east and south of it", () => {
+  const bbox: [number, number, number, number] = [33.8, -5.1, 42.1, 5.3];
+  const grid = gridOf(bbox, 3, 3);
+  const columnEdge = 33.8 + ((42.1 - 33.8) / 3) * 2;
+  const rowEdge = 5.3 - ((5.3 + 5.1) / 3) * 2;
+
+  assert.equal(gridCell(grid, 0, columnEdge, 5), 2);
+  assert.equal(gridCell(grid, 0, columnEdge - 0.01, 5), 1);
+  assert.equal(gridCell(grid, 0, 34, rowEdge), 6);
+  assert.equal(gridCell(grid, 0, 34, rowEdge + 0.01), 3);
 });

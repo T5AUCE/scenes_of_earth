@@ -646,6 +646,46 @@ test("land cover draws water as its neighbour while the legend keeps Permanent w
   }
 });
 
+test("the readout reports the stored class where the drawn ids hide it", async () => {
+  (globalThis as { __mask?: Uint8Array }).__mask = Uint8Array.of(1, 1, 1, 0);
+  (globalThis as { __values?: Float32Array }).__values = Float32Array.of(10, 80, 7, 10);
+
+  const harness = createViewHarness(false, undefined, "esa_worldcover", WATER_CLASSES);
+
+  try {
+    const view = createCategoricalView(harness.context);
+    await view.ready;
+
+    assert.equal(view.readout!(36.25, -1.25), null);
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    assert.deepEqual(view.readout!(36.25, -1.25), {
+      title: "Cover",
+      text: "Tree cover",
+      unit: "",
+      sourceNote: null,
+    });
+    const reading = view.readout!(36.25, -1.25);
+
+    assert.equal(view.readout!(36.75, -1.25), reading);
+    assert.equal(reading?.text, "Permanent water bodies");
+    assert.equal(view.readout!(36.25, -1.75)?.text, "No data");
+    assert.equal(view.readout!(36.75, -1.75), null);
+    assert.equal(view.readout!(35, -1.25), null);
+
+    view.show(null);
+
+    assert.equal(view.readout!(36.25, -1.25), null);
+
+    view.destroy();
+  } finally {
+    harness.cleanup();
+    Reflect.deleteProperty(globalThis, "__mask");
+    Reflect.deleteProperty(globalThis, "__values");
+  }
+});
+
 const SMALL_PATCHES: Record<string, (column: number, row: number) => number> = {
   island: (column, row) => (column === 3 && row === 3 ? 2 : 1),
   pair: (column, row) => (column >= 2 && column < 4 && row >= 2 && row < 4 ? 2 : 1),

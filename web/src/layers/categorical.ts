@@ -24,6 +24,7 @@ import {
 import { createClassFieldLayer } from "../gpu/class-field-layer";
 import { CLASS_HATCH_ID } from "../gpu/class-field-shaders";
 import { layerPosition, type LayerPosition } from "../gpu/tiled-layer";
+import { areaCell, ClassReader, lazyRead } from "../layer-readout";
 import { classLegend, classNoDataLegend } from "../legend";
 import { removeLayerAndSource, warmHiddenRaster } from "../map";
 import { classColors, classPaletteOptions, rgbToHex } from "../render/palettes";
@@ -34,7 +35,9 @@ import type {
   LayerContext,
   LayerControl,
   LayerMenu,
+  LayerReading,
   LayerView,
+  ReadoutOptions,
 } from "../types";
 import type { Draw } from "./allocate";
 import { createImagePainter } from "./categorical-image";
@@ -78,8 +81,13 @@ class CategoricalView implements LayerView {
   private readonly edgeMenu: EdgesMenu;
   private image: ReturnType<typeof createImagePainter> | null = null;
   private ids: Uint8Array | null = null;
+  // The drawn ids hide thin and coastal cells, so the readout rebuilds the stored classes.
+  private readonly storedIds = lazyRead(() => this.readStoredIds());
+  private readonly areaMask = lazyRead(() => this.readAreaMask());
+  private readonly classReader;
   private present = new Set<number>();
   private hasHatched = false;
+  private isDrawn = true;
   private readonly expandedGroups = new Set<string>();
   private palette: string;
   private colors;
@@ -101,6 +109,7 @@ class CategoricalView implements LayerView {
     if (!classes) throw new Error(`Layer "${layer.id}" needs classes`);
 
     this.classes = classes;
+    this.classReader = new ClassReader(layer.title, classes);
     this.classValues = this.classes.map(({ value }) => value);
     this.palette = context.display?.palette ?? defaultPalette(layer);
     this.colors = classColors(layer.id, this.classes, this.palette);
@@ -335,6 +344,7 @@ class CategoricalView implements LayerView {
   }
 
   private setVisible(visible: boolean) {
+    this.isDrawn = visible;
     const visibility = visible ? "visible" : "none";
 
     if (this.restorePosition) {
@@ -393,6 +403,21 @@ class CategoricalView implements LayerView {
     if (!this.image) this.gpu.setIds(this.ids);
 
     this.repaint();
+  }
+
+  private async readStoredIds() {
+    const { layer, openPiece } = this.context;
+    const valueArray = arrayDoc(layer, "value");
+    const raw = await readArray(await openPiece(layer.data.href), valueArray.path, [null, null]);
+    const values = await decodeInSlices(raw, valueArray);
+
+    return cellClassIdsInSlices(values, this.classValues);
+  }
+
+  private async readAreaMask() {
+    const { layer, openPiece } = this.context;
+
+    return readMask(await openPiece(layer.data.href), layer);
   }
 
   /**
@@ -504,6 +529,19 @@ class CategoricalView implements LayerView {
     this.setVisible(true);
     this.repaint();
     this.menuUpdates.dispatchEvent(new Event("change"));
+  }
+
+  readout(lng: number, lat: number, options?: ReadoutOptions): LayerReading | null {
+    const { layer, shift } = this.context;
+    const ids = this.storedIds(options?.onReady);
+    // One notification is enough: the re-read then asks for the mask if it is still missing.
+    const mask = this.areaMask(ids ? options?.onReady : undefined);
+    if (!ids || !this.isDrawn) return null;
+
+    const cell = areaCell(layer.grid, shift, lng, lat, mask);
+    if (cell === null) return null;
+
+    return this.classReader.read(ids[cell]);
   }
 
   legend() {

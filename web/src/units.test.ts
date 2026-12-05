@@ -9,6 +9,7 @@ import {
   displayUnitFor,
   formatArea,
   formatLength,
+  formatValue,
   isUnitFor,
   scaleUnitForElevation,
   unitOptions,
@@ -102,4 +103,34 @@ test("scene lengths and areas follow the elevation choice", () => {
   assert.equal(formatLength(5600, "ft"), "3.5 mi");
   assert.equal(formatArea(1234.5, "m"), "1,235 km²");
   assert.equal(formatArea(1234.5, "ft"), "477 mi²");
+});
+
+test("a value reads in the display unit with the decimals a native step keeps", () => {
+  assert.equal(formatValue(25.4, "mm/month", "mm/month", 1), "25.4");
+  assert.equal(formatValue(25.4, "mm/month", "in/month", 1), "1.000");
+  assert.equal(formatValue(0, "°C", "°F", 1), "32.0");
+  assert.equal(formatValue(1234.5, "m", "m", 1), "1,234.5");
+});
+
+test("a value that rounds to zero prints without a minus sign", () => {
+  assert.equal(formatValue(-0.04, "°C", "°C", 1), "0.0");
+});
+
+test("repeated reads in one unit pair build a single number formatter", () => {
+  const NativeFormat = Intl.NumberFormat;
+  let built = 0;
+  Intl.NumberFormat = new Proxy(NativeFormat, {
+    construct(target, args) {
+      built += 1;
+      return Reflect.construct(target, args);
+    },
+  });
+
+  try {
+    for (let value = 0; value < 50; value += 1) formatValue(value, "mm/month", "in/month", 7);
+  } finally {
+    Intl.NumberFormat = NativeFormat;
+  }
+
+  assert.equal(built, 1);
 });

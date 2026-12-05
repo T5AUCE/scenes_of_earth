@@ -10,6 +10,7 @@ import {
 import { createFieldMarksLayer } from "../gpu/field-marks-layer";
 import { keepThroughContextLoss } from "../gpu/tiled-layer";
 import { makeHtmlElement } from "../html";
+import { areaCell, lazyRead, ValueReader } from "../layer-readout";
 import {
   createDotLegend,
   createZoomWatch,
@@ -50,7 +51,9 @@ import type {
   LayerContext,
   LayerControl,
   LayerMenu,
+  LayerReading,
   LayerView,
+  ReadoutOptions,
   TimeDoc,
   UnitsMenu,
 } from "../types";
@@ -58,11 +61,13 @@ import { displayStops, displayUnitFor, isUnitFor, unitOptions } from "../units";
 import { type Draw, layerDraws } from "./allocate";
 import { ImageCrossfade } from "./crossfade";
 import { MarksFade, type MarksState } from "./field-marks-fade";
-import { fieldReader } from "./field-reader";
+import { createSourceNoteReader, fieldReader } from "./field-reader";
 import { createIsolineOverlay, type IsolineOverlay } from "./isolines";
 import { FALLBACK_PALETTE_NOTE } from "./layer-menu";
 
 const SERIES_OPACITY = 0.8;
+// The two steps of a fade and one more that a read has loaded ahead of the picture.
+const MAX_PAINTED_VALUES = 3;
 const SMOOTH_NOTE = "for display; values are per cell";
 
 /** Render a field time series with cached steps and a fitted colour legend. */
@@ -89,6 +94,7 @@ class FieldView implements LayerView {
   private readonly stopKeepingMarks: (() => void) | null;
   private readonly isolines: IsolineOverlay | null;
   private readonly mask: Promise<ArrayLike<number> | null> | null;
+  private readonly areaMask: (onReady?: () => void) => ArrayLike<number> | null;
   private readonly readStep;
   private readonly drawLatestStep;
   private readonly dotsZoomWatch;
@@ -107,10 +113,22 @@ class FieldView implements LayerView {
   private alive = true;
   // A slow read of an older step must not overwrite the one being displayed.
   private shownStep = -1;
+  // Arrays of steps whose picture was accepted, so the readout follows what shows and not what loaded.
+  private readonly paintedValues = new Map<number, Float32Array>();
+  private displayedStep = -1;
+  // Readouts that found no accepted paint yet, told once when one is shown.
+  private readonly paintWaiting = new Set<() => void>();
+  private readonly valueReader: ValueReader;
+  private readonly sourceNote: (step: number, cell: number, onReady?: () => void) => string | null;
   private activePaint: AbortController | null = null;
   private marksStep: number | null = null;
   private readonly marksFade = new MarksFade({
-    read: (step) => Promise.all([this.readStep.read(step, false), this.mask]),
+    read: async (step) => {
+      const [values, mask] = await Promise.all([this.readStep.read(step, false), this.mask]);
+      this.keepValues(step, values);
+
+      return [values, mask];
+    },
     toMarks: (values, mask) =>
       this.alive && this.draw === "dots" ? this.marksOf(values, mask) : null,
     isUploaded: (positions) => this.marks!.isReady(positions),
@@ -128,6 +146,7 @@ class FieldView implements LayerView {
       throw new Error(`Layer "${layer.id}" needs a palette, stops and a time axis`);
     }
 
+    this.valueReader = new ValueReader(layer.title, layer.units, rangeDecimals(layer));
     this.id = `${layer.id}-series`;
     this.fadeIds = [this.id, `${this.id}-next`];
     this.fade = new ImageCrossfade(
@@ -136,7 +155,10 @@ class FieldView implements LayerView {
         setImage: (slot, image) => setImage(map, this.fadeIds[slot], image),
         setOpacities: (opacities) => setPairOpacities(map, this.fadeIds, opacities),
       },
-      (step) => this.marksFade.delete(step),
+      (step) => {
+        this.marksFade.delete(step);
+        this.paintedValues.delete(step);
+      },
     );
     this.marksId = `${layer.id}-dots`;
 
@@ -166,12 +188,16 @@ class FieldView implements LayerView {
           .then((opened) => readMask(opened, layer))
           .catch(() => null)
       : null;
+    this.areaMask = lazyRead(
+      () => this.mask ?? openPiece(layer.data.href).then((opened) => readMask(opened, layer)),
+    );
     this.isolines =
       fallback === "isolines" ? createIsolineOverlay(context, inkPaint(this.ink)) : null;
     this.isolines?.setVisible(false);
 
     this.table = sampleTable(layer.grid, maxTextureSize(map), { preserveCoverage: true });
     this.readStep = fieldReader(layer, openPiece);
+    this.sourceNote = createSourceNoteReader(layer, openPiece);
     this.drawLatestStep = latestOnly((step: number) => this.drawStep(step));
 
     this.dotsZoomWatch = createZoomWatch(map, () => this.repaintDotSwatches());
@@ -471,10 +497,13 @@ class FieldView implements LayerView {
     // A painted image shows at once, so a pause never waits on the decoded values.
     if (this.draw === "colour" && this.fade.select(this.shownStep)) {
       this.followDominant(this.shownStep);
+      this.displayedStep = this.shownStep;
     } else if (this.draw === "isolines" && this.isolines?.holds(this.shownStep)) {
       this.isolines.select(this.shownStep);
+      this.displayedStep = this.shownStep;
     } else if (this.draw === "dots" && this.marksFade.has(this.shownStep)) {
       this.showMarks(this.marksFade.get(this.shownStep)!);
+      this.displayedStep = this.shownStep;
     }
 
     void this.drawLatestStep(this.shownStep);
@@ -495,7 +524,12 @@ class FieldView implements LayerView {
 
       if (step < 0 && nextStep >= 0) this.isolines!.setVisible(true);
 
-      this.isolines!.frame(step, nextStep, mix);
+      if (this.isolines!.frame(step, nextStep, mix)) {
+        const isNextHeld = nextStep < 0 || this.isolines!.holds(nextStep);
+        const shownMix = prefersReducedMotion() ? 0 : mix;
+        this.displayedStep = this.dominantStep(step, nextStep, shownMix, isNextHeld);
+      }
+
       this.refillIsolines(next, nextStep);
 
       return;
@@ -516,10 +550,19 @@ class FieldView implements LayerView {
       return;
     }
 
-    this.fade.frame(keyOf(step), keyOf(nextStep), mix);
+    if (this.fade.frame(keyOf(step), keyOf(nextStep), mix)) {
+      const isNextHeld = nextStep < 0 || this.fade.holds(nextStep);
+      this.displayedStep = this.dominantStep(step, nextStep, mix, isNextHeld);
+    }
+
     this.followDominant(mix < 0.5 ? step : nextStep);
 
     if (nextStep >= 0) this.fade.prepare(nextStep, () => this.loadNext(nextStep));
+  }
+
+  // The picture shows the incoming step from the fade midpoint on, once that step is painted.
+  private dominantStep(step: number, nextStep: number, mix: number, isNextHeld: boolean) {
+    return mix >= 0.5 && isNextHeld ? nextStep : step;
   }
 
   private refillIsolines(next: string, nextStep: number) {
@@ -551,6 +594,7 @@ class FieldView implements LayerView {
     if (isMissing) return;
 
     this.showFade(from, to, mix);
+    this.displayedStep = this.dominantStep(step, nextStep, mix, true);
   }
 
   // A layer that draws nothing yet still follows the label's step.
@@ -565,6 +609,7 @@ class FieldView implements LayerView {
 
     return () => {
       if (this.marks) this.marksFade.cache(step, this.marksOf(values, mask));
+      this.keepValues(step, values);
       return image;
     };
   }
@@ -612,6 +657,7 @@ class FieldView implements LayerView {
       if (!this.alive || this.draw !== "isolines") return;
 
       this.isolines!.prepareStep(step, values);
+      this.keepValues(step, values);
     } catch (error) {
       this.isolines?.markFailed(step);
       throw error;
@@ -672,6 +718,7 @@ class FieldView implements LayerView {
     if (this.colors !== colors || this.stops !== stops || step !== this.shownStep) return;
 
     this.fade.show(step, () => image);
+    this.showValues(step, values);
 
     // The hidden sources prepare under the zoom gate, so the first visible render skips them.
     for (const id of this.fadeIds) await warmHiddenRaster(this.context.map, id, signal);
@@ -707,6 +754,7 @@ class FieldView implements LayerView {
 
     this.marksFade.cache(step, state);
     this.showMarks(state);
+    this.showValues(step, values);
     this.marksStep = step;
 
     if (!this.marks) return;
@@ -736,6 +784,7 @@ class FieldView implements LayerView {
 
     this.isolines.setValues(values, step);
     this.isolines.setVisible(true);
+    this.showValues(step, values);
     await waitForIsolines(this.isolines, step, signal);
   }
 
@@ -766,6 +815,7 @@ class FieldView implements LayerView {
   }
 
   private hideStep() {
+    this.displayedStep = -1;
     this.fade.hide();
     this.marks?.setDots(false);
     this.marks?.setHatch(false);
@@ -809,6 +859,7 @@ class FieldView implements LayerView {
 
       if (isCached) this.marksFade.cache(step, state);
       if (this.draw === "colour") this.marksStep = step;
+      if (this.draw === "dots") this.showValues(step, values);
     }
 
     if (this.draw === "colour") {
@@ -833,9 +884,11 @@ class FieldView implements LayerView {
       if (this.colors !== colors || this.stops !== stops) return;
 
       this.fade.show(step, () => image);
+      this.showValues(step, values);
     } else if (this.draw === "isolines") {
       this.isolines!.setValues(values, step);
       this.isolines!.setVisible(true);
+      this.showValues(step, values);
     }
   }
 
@@ -869,12 +922,52 @@ class FieldView implements LayerView {
     this.setHatched(Boolean((mix < 0.5 ? from : to)?.hasHatch));
   }
 
+  private showValues(step: number, values: Float32Array) {
+    this.keepValues(step, values);
+    this.displayedStep = step;
+
+    const waiting = [...this.paintWaiting];
+    this.paintWaiting.clear();
+    for (const onReady of waiting) onReady();
+  }
+
+  private keepValues(step: number, values: Float32Array) {
+    this.paintedValues.delete(step);
+    this.paintedValues.set(step, values);
+
+    for (const kept of this.paintedValues.keys()) {
+      if (this.paintedValues.size <= MAX_PAINTED_VALUES) break;
+      if (kept !== this.displayedStep) this.paintedValues.delete(kept);
+    }
+  }
+
+  readout(lng: number, lat: number, options?: ReadoutOptions): LayerReading | null {
+    const { layer, shift } = this.context;
+    const onReady = options?.onReady;
+    const values = this.paintedValues.get(this.displayedStep);
+    if (this.draw === null) return null;
+    // A replacement paint still pending also leaves the readout on the old values.
+    const isPaintPending =
+      !values || (this.shownStep >= 0 && this.displayedStep !== this.shownStep);
+    if (isPaintPending && onReady) this.paintWaiting.add(onReady);
+    if (!values) return null;
+
+    const cell = areaCell(layer.grid, shift, lng, lat, this.areaMask(onReady));
+    if (cell === null) return null;
+
+    const note = this.sourceNote(this.displayedStep, cell, onReady);
+
+    return this.valueReader.read(values, cell, this.units, note);
+  }
+
   legend() {
     return this.legendBox;
   }
 
   destroy() {
     this.alive = false;
+    this.paintWaiting.clear();
+    this.paintedValues.clear();
     this.activePaint?.abort();
     this.activePaint = null;
     this.dotsZoomWatch.setActive(false);

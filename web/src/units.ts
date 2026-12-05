@@ -14,6 +14,10 @@ const MAX_DISPLAY_DECIMALS = 3;
 // A power of ten can sit a hair above its logarithm, which would add a spurious decimal.
 const LOG_TOLERANCE = 1e-9;
 
+// Unit pairs and decimals are few, so the cap only guards against unbounded growth.
+const MAX_CACHED_FORMATTERS = 64;
+const valueFormatters = new Map<string, (value: number) => string>();
+
 const UNIT_OPTIONS: Record<string, readonly string[]> = {
   "mm/month": ["mm/month", "in/month"],
   "°C": ["°C", "°F"],
@@ -55,6 +59,43 @@ export function convertRange(
   toUnit: string,
 ): [number, number] {
   return [convertValue(range[0], fromUnit, toUnit), convertValue(range[1], fromUnit, toUnit)];
+}
+
+/** A native value as text in a display unit, with the decimals a native step keeps. */
+export function formatValue(
+  value: number,
+  nativeUnits: string,
+  displayUnit: string,
+  nativeDecimals: number,
+): string {
+  const key = `${nativeUnits}|${displayUnit}|${nativeDecimals}`;
+  let formatter = valueFormatters.get(key);
+
+  if (!formatter) {
+    formatter = valueFormatter(nativeUnits, displayUnit, nativeDecimals);
+    if (valueFormatters.size >= MAX_CACHED_FORMATTERS) valueFormatters.clear();
+    valueFormatters.set(key, formatter);
+  }
+
+  return formatter(value);
+}
+
+function valueFormatter(
+  nativeUnits: string,
+  displayUnit: string,
+  nativeDecimals: number,
+): (value: number) => string {
+  const decimals = displayDecimals(nativeDecimals, nativeUnits, displayUnit);
+  const numberFormat = new Intl.NumberFormat("en", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+
+  // Adding zero turns a rounded -0 into 0, which would otherwise print as "-0".
+  return (value) =>
+    numberFormat.format(
+      Number(convertValue(value, nativeUnits, displayUnit).toFixed(decimals)) + 0,
+    );
 }
 
 /** The decimals that keep a display step as precise as a native one, capped for labels. */

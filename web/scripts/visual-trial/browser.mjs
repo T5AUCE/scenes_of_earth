@@ -744,6 +744,17 @@ async function trialLandcover(context, appUrl, spot, sceneId, options) {
   return records;
 }
 
+/** Waits for the entry flight and the UI slide-in to end, so hit tests see the resting layout. */
+function waitForSceneUi(page) {
+  return page.waitForFunction(
+    () =>
+      !document.body.classList.contains("scene-flying")
+      && !document.body.classList.contains("scene-ui-sliding"),
+    null,
+    { timeout: VIEW_TIMEOUT_MS },
+  );
+}
+
 /** Hit-tests every layout control at each viewport with the editor closed and open. */
 export async function trialLayout(context, appUrl, spot, sceneId, options, system = {}) {
   const browser = context.browser();
@@ -772,7 +783,7 @@ export async function layoutViewport(
     warmViewport: warm = (isolated) => installCache(isolated, HTTP_CACHE_DIR),
     watchViewport: watch = (page) => watchPage(page),
     loadViewport: load = (page) => openScene(page, appUrl, sceneId, spot),
-    settleViewport: settle = (page) => settledSample(page),
+    settleViewport: settle = (page) => settledSample(page).then(() => waitForSceneUi(page)),
     openEditor: edit = (page) => openLayoutEditor(page),
   } = system;
   const isolated = await isolate(browser, viewport);

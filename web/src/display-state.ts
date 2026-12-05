@@ -28,7 +28,14 @@ import {
   inkToLink,
 } from "./render/palettes";
 import { formatShowAs, parseShowAs, showAsOptions } from "./show-as";
-import type { DisplayTokens, EdgeSettings, LayerControl, LayerDisplay, LayerDoc } from "./types";
+import type {
+  Bbox,
+  DisplayTokens,
+  EdgeSettings,
+  LayerControl,
+  LayerDisplay,
+  LayerDoc,
+} from "./types";
 import { displayUnitFor, isUnitFor, unitOptions } from "./units";
 
 const STORAGE_KEY = "soe.display.v1";
@@ -64,6 +71,7 @@ export const NO_TOKENS: DisplayTokens = {
   dens: "",
   units: "",
   outline: "",
+  markers: "",
 };
 
 /** Default class edges keep a one-pixel anti-aliased border and preserve isolated cells. */
@@ -270,6 +278,45 @@ export function storeSmoothing(datasetId: string, radiusCells: number): void {
   }
 }
 
+/** A marker pinned in a scene, with its coordinates and optional label. */
+export interface Marker {
+  lat: number; // rounded to 4 decimals, within ±90
+  lng: number; // scene-frame longitude, canonical again when written
+  label: string; // decoded and trimmed, empty when the pin shows its letter only
+}
+
+/** The most markers a link carries, lettered A-J by position. */
+export const MAX_MARKERS = 10;
+
+/** The most characters of a marker label that a link keeps. */
+export const MARKER_LABEL_CHARS = 32;
+
+/** The fixed pin colour by marker position, which links never store. */
+export const MARKER_COLORS = [
+  "#1f77b4",
+  "#ff7f0e",
+  "#2ca02c",
+  "#d62728",
+  "#9467bd",
+  "#8c564b",
+  "#e377c2",
+  "#7f7f7f",
+  "#bcbd22",
+  "#17becf",
+];
+
+/** The letter a marker pin shows by position, A for the first marker through J. */
+export function markerLetter(index: number): string | undefined {
+  if (index < 0 || index >= MAX_MARKERS) return undefined;
+
+  return String.fromCharCode("A".charCodeAt(0) + index);
+}
+
+/** The pin colour of a marker by position, matching its letter. */
+export function markerColor(index: number): string | undefined {
+  return MARKER_COLORS[index];
+}
+
 /** The display choices of one scene that differ from the bundle's defaults. */
 export interface SceneDisplay {
   layers: Record<string, LayerDisplay>;
@@ -279,6 +326,8 @@ export interface SceneDisplay {
   showAs: Record<string, Draw>;
   /** The area outline's visibility, colour, and width. */
   outline: OutlineState;
+  /** Markers pinned in the scene, lettered A-J by position; empty when the link names none. */
+  markers?: Marker[];
 }
 
 /** A scene's display state and whether part of the link had to be dropped. */
@@ -366,7 +415,8 @@ export function layerUnits(layer: LayerDoc) {
 /**
  * Resolve linked choices before browser preferences and bundle defaults.
  * A link with `as` is a complete Show as snapshot, so stored Show as choices are ignored for that
- * visit. Drop tokens that name nothing in the scene.
+ * visit. Drop tokens that name nothing in the scene. Without a bbox every valid marker stays,
+ * because the area it must fall in is not known yet.
  */
 export function resolveDisplay(
   layers: LayerDoc[],
@@ -377,6 +427,7 @@ export function resolveDisplay(
   storedDensities: Record<string, number> = {},
   storedUnits: Record<string, string> = {},
   storedOutline: OutlineState | null = null,
+  bbox?: Bbox,
 ): ResolvedDisplay {
   const display: SceneDisplay = {
     layers: {},
@@ -482,6 +533,10 @@ export function resolveDisplay(
     display.outline = { ...storedOutline };
   }
 
+  const parsed = parseMarkers(tokens.markers ?? "", bbox);
+  display.markers = parsed.markers;
+  if (parsed.dropped) dropped = true;
+
   const units = new Set(layers.flatMap(layerUnits));
 
   for (const unit of tokens.off.split(",").filter(Boolean)) {
@@ -557,7 +612,8 @@ function addBlendHalves(off: Set<string>, pair: BlendPair | null) {
  * the receiver sees the sender's colours whatever palettes their browser remembers. Ranges, inks
  * and off parts appear only when they differ from the defaults. Every dot layer names its effective
  * density and every convertible layer names its effective units, and the outline always rides the
- * link, because an omitted default would let the receiver's stored choice win.
+ * link, because an omitted default would let the receiver's stored choice win. Pinned markers
+ * ride the link too, while an empty marker list writes nothing.
  */
 export function formatDisplayParams(display: SceneDisplay, layers: LayerDoc[]) {
   const units = layers.flatMap(layerUnits);
@@ -567,6 +623,7 @@ export function formatDisplayParams(display: SceneDisplay, layers: LayerDoc[]) {
   const off = units.filter(
     (unit) => display.off.has(unit) && !(allocation.owner === BLEND && pair?.includes(unit)),
   );
+  const markers = formatMarkers(display.markers ?? []);
 
   const parameters = {
     pal: layers.flatMap((layer) => {
@@ -599,6 +656,7 @@ export function formatDisplayParams(display: SceneDisplay, layers: LayerDoc[]) {
       (display.outline.shown ? "on" : "off")
         + `:${outlineToLink(display.outline.color)}:${display.outline.widthPx}`,
     ],
+    markers: markers === "" ? [] : [markers],
   };
 
   return Object.entries(parameters)
@@ -902,4 +960,169 @@ function quantiseOutlineWidth(width: number): number {
     MAX_OUTLINE_WIDTH_PX,
     Math.max(MIN_OUTLINE_WIDTH_PX, steps * OUTLINE_WIDTH_STEP_PX),
   );
+}
+
+const COORDINATE_PATTERN = /^-?\d+(\.\d+)?$/;
+const MAX_READ_DECIMALS = 6;
+const LINK_DECIMALS = 4;
+const MAX_LATITUDE_DEG = 90;
+const FULL_CIRCLE_DEG = 360;
+const HALF_CIRCLE_DEG = 180;
+const HIGH_SURROGATE_MIN = 0xd800;
+const HIGH_SURROGATE_MAX = 0xdbff;
+
+/**
+ * Read link markers against the scene bbox. Coordinates round to 4 decimals and labels decode
+ * to 32 characters, while anything malformed, outside the bbox or past the cap of ten drops
+ * with a true flag for the shared note. Without a bbox every valid marker stays, because the
+ * area it must fall in is not known yet.
+ */
+export function parseMarkers(raw: string, bbox?: Bbox): { markers: Marker[]; dropped: boolean } {
+  const markers: Marker[] = [];
+  let dropped = false;
+
+  for (const item of raw.split(",")) {
+    if (item === "") continue;
+
+    const marker = parseMarkerItem(item, bbox);
+
+    if (!marker || markers.length >= MAX_MARKERS) {
+      dropped = true;
+      continue;
+    }
+
+    markers.push(marker);
+  }
+
+  return { markers, dropped };
+}
+
+// Extra item fields are ignored, so a future fourth field still reads in an older link.
+function parseMarkerItem(item: string, bbox: Bbox | undefined): Marker | null {
+  const [latText, lngText, labelText] = item.split(":");
+  const lat = readCoordinate(latText);
+  const lng = readCoordinate(lngText);
+
+  if (lat === null || lng === null) return null;
+  if (Math.abs(lat) > MAX_LATITUDE_DEG) return null;
+
+  const roundedLat = roundCoordinate(lat);
+  const canonicalLng = canonicalLongitude(roundCoordinate(lng));
+  const frameLng = roundCoordinate(bbox ? shiftIntoFrame(canonicalLng, bbox) : canonicalLng);
+  if (bbox && !isInBbox(roundedLat, frameLng, bbox)) return null;
+
+  const label = readMarkerLabel(labelText);
+  if (label === null) return null;
+
+  return { lat: roundedLat, lng: frameLng, label };
+}
+
+function readCoordinate(text: string | undefined): number | null {
+  if (text === undefined || !COORDINATE_PATTERN.test(text)) return null;
+
+  const fraction = text.split(".")[1];
+  if (fraction !== undefined && fraction.length > MAX_READ_DECIMALS) return null;
+
+  const value = Number(text);
+
+  return Number.isFinite(value) ? value : null;
+}
+
+function roundCoordinate(value: number): number {
+  const rounded = Number(value.toFixed(LINK_DECIMALS));
+
+  return rounded === 0 ? 0 : rounded;
+}
+
+function canonicalLongitude(lng: number): number {
+  if (lng >= -HALF_CIRCLE_DEG && lng < HALF_CIRCLE_DEG) return lng === 0 ? 0 : lng;
+
+  const wrapped =
+    ((((lng + HALF_CIRCLE_DEG) % FULL_CIRCLE_DEG) + FULL_CIRCLE_DEG) % FULL_CIRCLE_DEG)
+    - HALF_CIRCLE_DEG;
+
+  return wrapped === 0 ? 0 : wrapped;
+}
+
+// One shift of 360 degrees either way reaches every bbox, because no area spans that far.
+function shiftIntoFrame(lng: number, bbox: Bbox): number {
+  const [west, , east] = bbox;
+  if (lng < west) return lng + FULL_CIRCLE_DEG;
+  if (lng > east) return lng - FULL_CIRCLE_DEG;
+
+  return lng;
+}
+
+function isInBbox(lat: number, lng: number, bbox: Bbox): boolean {
+  const [west, south, east, north] = bbox;
+
+  return lat >= south && lat <= north && lng >= west && lng <= east;
+}
+
+function readMarkerLabel(raw: string | undefined): string | null {
+  if (raw === undefined || raw === "") return "";
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw.replaceAll("+", " "));
+  } catch {
+    return null;
+  }
+
+  return normalizeMarkerLabel(decoded);
+}
+
+/** Strip controls, trim and keep 32 full characters for a marker label in links. */
+function normalizeMarkerLabel(text: string): string {
+  return truncateLabel(stripControls(text).trim());
+}
+
+// Truncation counts characters rather than UTF-16 units, so an emoji never splits in two.
+function truncateLabel(text: string): string {
+  let count = 0;
+  let end = 0;
+
+  while (end < text.length && count < MARKER_LABEL_CHARS) {
+    const code = text.charCodeAt(end);
+    end += code >= HIGH_SURROGATE_MIN && code <= HIGH_SURROGATE_MAX ? 2 : 1;
+    count++;
+  }
+
+  return text.slice(0, end);
+}
+
+// Control characters never survive a link, so they are stripped before trimming.
+function stripControls(text: string): string {
+  let kept = "";
+
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+
+    if (code >= 32 && code !== 127) kept += text[index];
+  }
+
+  return kept;
+}
+
+/**
+ * Write markers for a link with 4 decimals and encoded labels, so the receiver reads back the
+ * same pins. Longitudes return to canonical form because the loader shifts them again.
+ */
+export function formatMarkers(markers: readonly Marker[]): string {
+  return markers
+    .map(({ lat, lng, label }) => {
+      const rounded = canonicalLongitude(roundCoordinate(lng));
+      const point = `${formatCoordinate(lat)}:${formatCoordinate(rounded)}`;
+      const name = normalizeMarkerLabel(label);
+
+      return name === "" ? point : `${point}:${encodeURIComponent(name)}`;
+    })
+    .join(",");
+}
+
+function formatCoordinate(value: number): string {
+  let text = value.toFixed(LINK_DECIMALS);
+  if (text.includes(".")) text = text.replace(/0+$/, "").replace(/\.$/, "");
+
+  return text === "-0" ? "0" : text;
 }

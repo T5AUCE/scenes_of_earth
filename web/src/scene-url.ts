@@ -123,7 +123,7 @@ export function routeFor(search: string, state: { panel?: string } | null): Rout
     target,
     time: isTime ? time : null,
     panel: state?.panel ?? null,
-    display: displayTokens(parameters),
+    display: displayTokens(parameters, search),
   };
 }
 
@@ -165,7 +165,7 @@ function monthBefore(exclusiveEnd: string) {
 }
 
 // Repeated parameters join into one list, so the last entry for a layer wins.
-function displayTokens(parameters: URLSearchParams): DisplayTokens {
+function displayTokens(parameters: URLSearchParams, search: string): DisplayTokens {
   const joined = (key: string) => parameters.getAll(key).join(",");
 
   return {
@@ -177,8 +177,24 @@ function displayTokens(parameters: URLSearchParams): DisplayTokens {
     dens: joined("dens"),
     units: joined("units"),
     outline: joined("outline"),
+    markers: rawJoinedParameter(search, "markers"),
     charts: parameters.get(CHARTS_PARAM) ?? "",
   };
+}
+
+// Keep marker values encoded so label punctuation cannot become separators.
+function rawJoinedParameter(search: string, name: string): string {
+  const query = search.startsWith("?") ? search.slice(1) : search;
+  const values: string[] = [];
+
+  for (const part of query.split("&")) {
+    const separator = part.indexOf("=");
+    const key = separator < 0 ? part : part.slice(0, separator);
+
+    if (key === name) values.push(separator < 0 ? "" : part.slice(separator + 1));
+  }
+
+  return values.join(",");
 }
 
 /** The raw charts token of a search string, or null when the link carries none. */
@@ -189,18 +205,24 @@ export function chartsTokenFor(search: string) {
 }
 
 /**
- * Return a search string with the charts token set or removed, preserving the other
- * parameters through URLSearchParams instead of raw query concatenation.
+ * Return a search string with the charts token set or removed. The other parameters stay
+ * byte-identical instead of passing through URLSearchParams, because re-encoding would turn
+ * the raw separators of the markers parameter into escapes that no longer parse.
  */
 export function withChartsToken(search: string, token: string | null) {
-  const parameters = new URLSearchParams(search);
+  const query = search.startsWith("?") ? search.slice(1) : search;
+  const kept = query.split("&").filter((part) => part !== "" && !isChartsParam(part));
 
-  if (token === null) parameters.delete(CHARTS_PARAM);
-  else parameters.set(CHARTS_PARAM, token);
+  if (token !== null) kept.push(`${CHARTS_PARAM}=${token}`);
 
-  const query = parameters.toString();
+  return kept.length === 0 ? "" : `?${kept.join("&")}`;
+}
 
-  return query ? `?${query}` : "";
+function isChartsParam(part: string) {
+  const separator = part.indexOf("=");
+  const key = separator < 0 ? part : part.slice(0, separator);
+
+  return key === CHARTS_PARAM;
 }
 
 /** A year, month, or day in the link selects the first step that starts in it. */

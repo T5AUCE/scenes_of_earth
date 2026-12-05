@@ -56,18 +56,27 @@ function mockModule(specifier: string) {
           (globalThis.warmedIds ??= []).push("warmed");
         };
       `;
+    case "../data":
+      return `
+        export const readMask = async () => globalThis.blendMask ?? Uint8Array.of(1, 1, 1, 1);
+      `;
     case "./field-reader":
       return `
-        export const fieldReader = () => ({
+        export const fieldReader = (layer) => ({
           prime: () => {},
+          release: () => {},
+          setPlaying: () => {},
+          maxLookahead: () => 4,
           read: (step) => new Promise((resolve, reject) => {
             const isFailing = globalThis.failedSteps?.has(step);
             globalThis.pendingReads.push(() => {
               if (isFailing) reject(new Error("read failed"));
-              else resolve(Float32Array.of(1, 1, 1, 1));
+              else resolve(globalThis.blendStepValues?.[layer.id]?.[step] ?? Float32Array.of(1, 1, 1, 1));
             });
           }),
         });
+        export const createSourceNoteReader = (layer) => (step, cell) =>
+          globalThis.blendSourceNotes?.[\`\${layer.id}:\${cell}\`] ?? null;
       `;
     default:
       return null;
@@ -599,5 +608,147 @@ function layerOf(id: string, values: string[], end: string) {
     style: { stops: [0, 1] },
     time: { step: "P1M", values, end, method: null },
     arrays: {},
+    data: { href: `${id}-grid` },
   } as unknown as LayerDoc;
 }
+
+test("readouts report each half's displayed cell with its own unit", async () => {
+  const { view, flush } = mountFadingBlend();
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  await flush();
+  view.readouts!(0.5, 1.5);
+  await flush();
+
+  assert.deepEqual(view.readouts!(0.5, 1.5), [
+    { title: "rain", text: "1", unit: "", sourceNote: null },
+    { title: "temperature", text: "1", unit: "", sourceNote: null },
+  ]);
+});
+
+test("readouts follow the fade midpoint", async () => {
+  const { view, flush } = mountFadingBlend();
+  Object.assign(globalThis, {
+    blendStepValues: {
+      rain: [Float32Array.of(1, 2, 3, 4), Float32Array.of(10, 20, 30, 40)],
+      temperature: [Float32Array.of(5, 5, 5, 5), Float32Array.of(50, 50, 50, 50)],
+    },
+  });
+
+  try {
+    view.show("colour");
+    view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0);
+    await flush();
+    view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0);
+    await flush();
+    view.readouts!(0.5, 1.5);
+    await flush();
+
+    view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0.25);
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5).map((row) => row.text),
+      ["1", "5"],
+    );
+
+    view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0.75);
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5).map((row) => row.text),
+      ["10", "50"],
+    );
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendStepValues");
+  }
+});
+
+test("readouts carry each half's fallback note and the readout combines them", async () => {
+  const { view, flush } = mountFadingBlend();
+  Object.assign(globalThis, { blendSourceNotes: { "rain:0": "ERA5" } });
+
+  try {
+    view.show("colour");
+    view.setTime(FADE_TIMES[0]);
+    await flush();
+    view.readouts!(0.5, 1.5);
+    await flush();
+
+    const [rain, temperature] = view.readouts!(0.5, 1.5);
+    assert.equal(rain.sourceNote, "ERA5");
+    assert.equal(temperature.sourceNote, null);
+    assert.equal(view.readout!(0.5, 1.5)?.sourceNote, "ERA5");
+
+    Object.assign(globalThis, { blendSourceNotes: { "rain:0": "ERA5", "temperature:0": "ERA5" } });
+    assert.equal(view.readout!(0.5, 1.5)?.sourceNote, "ERA5");
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendSourceNotes");
+  }
+});
+
+test("repeated readouts reuse the halves' readings", async () => {
+  const { view, flush } = mountFadingBlend();
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  await flush();
+  view.readouts!(0.5, 1.5);
+  await flush();
+
+  const first = view.readouts!(0.5, 1.5);
+  const again = view.readouts!(0.5, 1.5);
+
+  assert.equal(again, first);
+  assert.equal(again[0], first[0]);
+  assert.equal(again[1], first[1]);
+  assert.notEqual(first[0], first[1]);
+});
+
+test("readouts stay empty outside the mask, while hidden, and before paint", async () => {
+  const { view, flush } = mountFadingBlend();
+  Object.assign(globalThis, { blendMask: Uint8Array.of(1, 0, 1, 1) });
+
+  try {
+    assert.deepEqual(view.readouts!(0.5, 1.5), []);
+    assert.equal(view.readout!(0.5, 1.5), null);
+
+    view.show("colour");
+    view.setTime(FADE_TIMES[0]);
+    await flush();
+    view.readouts!(0.5, 1.5);
+    await flush();
+
+    assert.equal(view.readouts!(1.5, 1.5).length, 0);
+
+    view.show(null);
+    assert.deepEqual(view.readouts!(0.5, 1.5), []);
+    assert.equal(view.readout!(0.5, 1.5), null);
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendMask");
+  }
+});
+
+test("hidden and shown again reads the retained image without waiting for a pending step", async () => {
+  const { view, flush, opacities } = mountFadingBlend();
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  await flush();
+  view.readouts!(0.5, 1.5);
+  await flush();
+
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5).map((row) => row.text),
+    ["1", "1"],
+  );
+
+  // Hiding keeps the painted pair while the replacement step stays unread.
+  view.show(null);
+  const warming = view.prepare!(FADE_TIMES[1]);
+  view.show("colour");
+
+  assert.deepEqual(opacities().at(-1), [0.8, 0]);
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5).map((row) => row.text),
+    ["1", "1"],
+  );
+  assert.equal(view.readout!(0.5, 1.5)?.text, "1 · 1");
+
+  await flush();
+  await warming;
+});

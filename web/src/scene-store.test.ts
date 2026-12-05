@@ -425,6 +425,26 @@ test("draw layers drive allocation while validation layers keep failed charts", 
   assert.deepEqual([...store.getSnapshot().on], ["chirps"]);
 });
 
+test("markers copy on every snapshot and on display updates", () => {
+  const initial: SceneDisplay = { ...display(), markers: [{ lat: 0, lng: 37, label: "base" }] };
+  const store = createSceneStore(LAYERS, initial);
+  const before = store.getSnapshot();
+
+  initial.markers![0].label = "mutated";
+
+  assert.deepEqual(store.getSnapshot().display.markers, [{ lat: 0, lng: 37, label: "base" }]);
+
+  store.dispatch({
+    kind: "display",
+    update: (next) => {
+      next.markers = [{ lat: 1, lng: 38, label: "" }];
+    },
+  });
+
+  assert.deepEqual(before.display.markers, [{ lat: 0, lng: 37, label: "base" }]);
+  assert.deepEqual(store.getSnapshot().display.markers, [{ lat: 1, lng: 38, label: "" }]);
+});
+
 function display(): SceneDisplay {
   return { layers: {}, off: new Set(), showAs: {}, outline: { ...DEFAULT_OUTLINE } };
 }

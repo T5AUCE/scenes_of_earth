@@ -549,6 +549,247 @@ body.scene-flying #panel {
   margin-bottom: 4px;
 }
 
+#scene-tools {
+  position: absolute;
+  /* Below the status badge, which keeps the top-left corner in scene mode. */
+  top: 40px;
+  left: 8px;
+  /* The column starts 8 px left of this edge, so the bar never slides under it. */
+  right: 316px;
+  z-index: 1;
+  display: flex;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font: 13px var(--font-body);
+  background: var(--panel-background);
+  box-shadow: var(--panel-outline);
+}
+
+#scene-tools[hidden] {
+  display: none;
+}
+
+#scene-tools button {
+  padding: 2px 8px;
+  font-size: 13px;
+}
+
+#scene-tools button[aria-pressed="true"] {
+  font-weight: bold;
+  text-decoration: underline;
+}
+
+body.scene-entering #scene-tools {
+  visibility: hidden;
+}
+
+body.scene-tool-inspect #map canvas,
+body.scene-tool-marker #map canvas {
+  cursor: crosshair;
+}
+
+/* The Inspect lens follows the cursor with one row per layer, never taking pointer events. */
+.inspect-lens {
+  position: fixed;
+  z-index: 2;
+  max-width: 280px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font: 12px var(--font-body);
+  background: var(--panel-background);
+  box-shadow: var(--panel-outline);
+  pointer-events: none;
+}
+
+.inspect-lens[hidden] {
+  display: none;
+}
+
+body.scene-entering .inspect-lens {
+  visibility: hidden;
+}
+
+.inspect-lens .inspect-coords,
+.inspect-lens .inspect-step {
+  color: #444;
+}
+
+.inspect-lens .inspect-rows {
+  margin-top: 4px;
+}
+
+.inspect-lens .inspect-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.inspect-lens .inspect-title {
+  font-weight: bold;
+}
+
+.inspect-lens .inspect-note {
+  margin-left: auto;
+  color: #666;
+  font-size: 11px;
+}
+
+.inspect-lens .inspect-empty {
+  margin-top: 4px;
+  color: #444;
+}
+
+/* Marker pins keep a white letter on their colour with a dark edge on both themes. */
+.marker-pin {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(0, 0, 0, 0.65);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  color: #fff;
+  font: bold 12px var(--font-body);
+  line-height: 1;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  cursor: grab;
+}
+
+.marker-pin.marker-highlight {
+  box-shadow:
+    0 0 0 2px #fff,
+    0 0 0 4px rgba(0, 0, 0, 0.7);
+}
+
+/* The dock stacks windows under the toolbar on the left above the time bar. */
+#marker-dock {
+  position: absolute;
+  top: 84px;
+  left: 8px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100% - 84px - var(--marker-dock-bottom, 8px));
+  overflow: auto;
+}
+
+#marker-dock[hidden] {
+  display: none;
+}
+
+/* Marker windows float over the free map area with move, resize and collapse. */
+.marker-window {
+  z-index: 3;
+  width: 264px;
+  min-width: 200px;
+  max-width: 360px;
+  min-height: 96px;
+  max-height: 60vh;
+  overflow: auto;
+  border-radius: 4px;
+  font: 12px var(--font-body);
+  background: var(--panel-background);
+  box-shadow: var(--panel-outline);
+  resize: both;
+}
+
+.marker-window:not(.marker-docked) {
+  position: fixed;
+}
+
+.marker-window.marker-docked {
+  position: static;
+  resize: both;
+}
+
+.marker-window[hidden] {
+  display: none;
+}
+
+.marker-window.marker-highlight {
+  box-shadow:
+    var(--panel-outline),
+    0 0 0 2px #fff,
+    0 0 0 4px rgba(0, 0, 0, 0.7);
+}
+
+body.scene-entering .marker-window,
+body.scene-entering #marker-dock {
+  visibility: hidden;
+}
+
+.marker-window .marker-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 4px 4px 0 0;
+  color: #fff;
+  cursor: move;
+}
+
+.marker-window .marker-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: bold;
+}
+
+.marker-window .marker-head button {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 3px;
+  background: transparent;
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.marker-window .marker-rename {
+  flex: 1;
+  min-width: 0;
+  font: 12px var(--font-body);
+}
+
+.marker-window .marker-body {
+  padding: 6px 8px;
+}
+
+.marker-window .marker-coords,
+.marker-window .marker-step {
+  color: #444;
+}
+
+.marker-window .marker-rows {
+  margin-top: 4px;
+}
+
+.marker-window .marker-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.marker-window .marker-field {
+  font-weight: bold;
+}
+
+.marker-window .marker-note {
+  margin-left: auto;
+  color: #666;
+  font-size: 11px;
+}
+
+.marker-window .marker-empty {
+  margin-top: 4px;
+  color: #444;
+}
+
 #scene-column {
   /* No z-index, so the fixed editor keeps its own level above the map controls. */
   position: absolute;
@@ -1359,6 +1600,11 @@ body.scene-mode .maplibregl-ctrl-scale {
     right: 8px;
     /* The settled source attribution wraps to about five lines, so the timeline rides above it. */
     bottom: 88px;
+  }
+
+  #scene-tools {
+    /* The column becomes a bottom sheet, so the bar spans the freed width. */
+    right: 8px;
   }
 
   .layer-editor {

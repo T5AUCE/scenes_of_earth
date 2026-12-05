@@ -24,6 +24,7 @@ import { createMaskLayers } from "./gpu/mask-layer";
 import { keepThroughContextLoss } from "./gpu/tiled-layer";
 import { makeHtmlElement } from "./html";
 import { polygonParts } from "./label-filter";
+import { BLEND, type Draw, type Hidden } from "./layers/allocate";
 import {
   addBorders,
   BORDER_DISPUTED_ID,
@@ -44,7 +45,10 @@ import { loadNamePreference, preferredName } from "./name-preference";
 import { prefersReducedMotion } from "./reduced-motion";
 import { shiftLongitudes, worldShift } from "./render/mercator";
 import { flightDuration, flyIn, watchResize } from "./scene-camera";
+import { mountSceneMarkers, type SceneMarkers } from "./scene-markers";
+import { mountInspectLens, type InspectLens } from "./scene-readout";
 import type { SceneStore } from "./scene-store";
+import { mountSceneTools, type SceneTools } from "./scene-tools";
 import {
   routeFor,
   sameTarget,
@@ -54,7 +58,7 @@ import {
   type SceneTarget,
   withChartsToken,
 } from "./scene-url";
-import type { AreaFeature, Bbox, DisplayTokens, Scene } from "./types";
+import type { AreaFeature, Bbox, DisplayTokens, LayerView, Scene } from "./types";
 import {
   PANEL_TABS,
   type FullOpenOptions,
@@ -157,6 +161,11 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
   let entryGeneration = 0;
   let entryPanel: EntryPanel | undefined;
   let isSliding = false;
+  let toolbar: SceneTools | null = null;
+  let lens: InspectLens | null = null;
+  let markers: SceneMarkers | null = null;
+  let stepLabel: string | null = null;
+  let lensViews: () => LayerView[] = () => [];
 
   return { enter, exit, target: () => current?.target ?? null, showFullscreen };
 
@@ -211,7 +220,10 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
       },
       onTime: (time, label) => {
         clock.update(time, label);
+        stepLabel = label;
         current?.panel.setTime(time, label);
+        lens?.refresh();
+        markers?.refresh();
       },
       onPlayingChange: (playing) => clock.setPlaying(playing),
       onUnits: (_elevation, _displayUnits, layerIds) => {
@@ -221,6 +233,8 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
           return;
         }
         current.syncLayers(layerIds);
+        lens?.refresh();
+        markers?.refresh();
       },
     });
 
@@ -237,6 +251,11 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     clock.publishEntry(entry);
     clock.markEntered();
 
+    // The bar mounts first, so the entry lock covers its buttons too.
+    lensViews = viewsProvider(mounted);
+    mountToolbar();
+    mountLens();
+    mountMarkers(scene, mounted);
     lockEntry();
     current = startScene(
       scene,
@@ -300,6 +319,22 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
   }
 
   function closeCurrentScene() {
+    if (toolbar) {
+      toolbar.element.hidden = true;
+      toolbar.destroy();
+      toolbar = null;
+    }
+    if (lens) {
+      lens.destroy();
+      lens = null;
+    }
+    if (markers) {
+      markers.destroy();
+      markers = null;
+    }
+    stepLabel = null;
+    lensViews = () => [];
+
     current?.close();
     current = null;
   }
@@ -317,10 +352,105 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
 
   // The map and interface ignore input while the scene opens, so nothing can move the camera.
   function setInputLocked(isLocked: boolean) {
-    for (const element of [map.getContainer(), roots.column, roots.timeBar]) {
+    const elements = [map.getContainer(), roots.column, roots.timeBar];
+    if (toolbar) elements.push(toolbar.element);
+
+    for (const element of elements) {
       element.inert = isLocked;
     }
     entryPanel?.setInert(isLocked);
+  }
+
+  // The toolbar lives in its own bar, so it mounts beside the column and dies with the scene.
+  function mountToolbar() {
+    toolbar?.destroy();
+    toolbar = null;
+
+    const root = toolbarRoot();
+    if (!root) return;
+
+    root.hidden = false;
+    toolbar = mountSceneTools(root);
+  }
+
+  // The lens floats over the map while Inspect is active, reading the mounted scene's views.
+  function mountLens() {
+    lens?.destroy();
+    lens = null;
+
+    if (!toolbar) return;
+
+    try {
+      const host = document.body as unknown as HTMLElement | undefined;
+      if (!host || typeof host.append !== "function") return;
+
+      lens = mountInspectLens(host, {
+        map,
+        tools: toolbar,
+        views: lensViews,
+        stepLabel: () => stepLabel,
+      });
+    } catch {
+      lens = null;
+    }
+  }
+
+  // The markers read the same switched-on views at the scrubber step with finest detail.
+  function mountMarkers(scene: Scene, mounted: Pick<ReturnType<typeof mountScene>, "store">) {
+    markers?.destroy();
+    markers = null;
+
+    if (!toolbar) return;
+
+    try {
+      markers = mountSceneMarkers({
+        map,
+        tools: toolbar,
+        store: mounted.store,
+        views: lensViews,
+        stepLabel: () => stepLabel,
+        bbox: scene.area.bbox,
+        shift: worldShift(scene.area.bbox),
+        column: roots.column,
+        timeBar: roots.timeBar,
+      });
+    } catch {
+      markers = null;
+    }
+  }
+
+  // The lens asks only switched-on views that still draw, reading the live snapshot.
+  function viewsProvider(
+    mounted: Pick<ReturnType<typeof mountScene>, "views" | "blend" | "store">,
+  ) {
+    const readable: LayerView[] = [];
+
+    return (): LayerView[] => {
+      readable.length = 0;
+      const { allocation, on } = mounted.store.getSnapshot();
+
+      for (const view of mounted.views) {
+        if (isViewReadable(view, allocation.draws, on)) readable.push(view);
+      }
+
+      const blend = mounted.blend;
+      if (blend && typeof allocation.draws.get(BLEND) === "string") readable.push(blend);
+
+      return readable;
+    };
+  }
+
+  // Terrain counts as readable while its Relief or Contours part still draws.
+  function isViewReadable(
+    view: LayerView,
+    draws: Map<string, Draw | Hidden>,
+    on: ReadonlySet<string>,
+  ): boolean {
+    for (const part of view.parts) {
+      if (on.has(part.id) && typeof draws.get(part.id) === "string") return true;
+    }
+
+    return false;
   }
 
   function mountPanel(scene: Scene, timeline: SceneTimeline, clock: SceneClock, store: SceneStore) {
@@ -757,7 +887,20 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
   }
 }
 
-/** Keep the docked column above the attribution and time bar. */
+/** The toolbar bar, which the page provides and tests may omit. */
+function toolbarRoot(): HTMLElement | null {
+  try {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") {
+      return null;
+    }
+
+    return document.getElementById("scene-tools");
+  } catch {
+    return null;
+  }
+}
+
+/** Keep the docked column and the marker dock above the attribution and time bar. */
 function watchDocking(roots: SceneRoots): () => void {
   if (typeof ResizeObserver === "undefined") return () => {};
 
@@ -774,6 +917,13 @@ function watchDocking(roots: SceneRoots): () => void {
         dockedExtent(roots.timeBar, roots.column) + DOCK_GAP_PX,
       );
       root.style.setProperty("--scene-dock-bottom", `${dockBottom}px`);
+      // The footer and time bar anchor left, so their heights bound the marker dock.
+      const markerBottom = Math.max(
+        DOCK_GAP_PX,
+        bottomExtent(footer) + DOCK_GAP_PX,
+        bottomExtent(roots.timeBar) + DOCK_GAP_PX,
+      );
+      root.style.setProperty("--marker-dock-bottom", `${markerBottom}px`);
     };
     const observer = new ResizeObserver(updateDocking);
 

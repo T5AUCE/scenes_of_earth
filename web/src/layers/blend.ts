@@ -1,6 +1,8 @@
 /** Combine cached rainfall and temperature steps into a bivariate colour layer. */
+import { readMask } from "../data";
 import { rangeDecimals } from "../display-state";
 import { makeHtmlElement } from "../html";
+import { areaCell, lazyRead, ValueReader } from "../layer-readout";
 import { bivariateLegend } from "../legend";
 import {
   addImagePair,
@@ -20,14 +22,16 @@ import { crossSampleTable, type SampleTable, sampleTable } from "../render/merca
 import { RAIN_TEMPERATURE_GRID } from "../render/palettes";
 import type { StepReader } from "../step-reader";
 import { formatTime, latestOnly, stepAt } from "../timeline";
-import type { LayerContext, LayerDoc, LayerView, TimeDoc } from "../types";
+import type { LayerContext, LayerDoc, LayerReading, LayerView, TimeDoc } from "../types";
 import { displayStops } from "../units";
 import { BLEND, type Draw, differingPeriodNote, missingStepNote } from "./allocate";
 import { ImageCrossfade } from "./crossfade";
-import { fieldReader } from "./field-reader";
+import { createSourceNoteReader, fieldReader } from "./field-reader";
 
 const BLEND_OPACITY = 0.8;
 const SMOOTH_NOTE = "for display; values are per cell";
+// Painted pairs of steps stay for the readout, like the three steps a field view keeps.
+const MAX_PAINTED_PAIRS = 3;
 
 /** The title of the blended layer, as its card and the colour picker name it. */
 export const BLEND_TITLE = "Rainfall + Temperature (Blended)";
@@ -48,6 +52,11 @@ export interface BlendContext extends Pick<
 export interface BlendView extends LayerView {
   show(draw: Draw | null): void;
   restyle(): void;
+  /**
+   * One reading per half that holds the pointer cell, for lenses that list every layer. It is
+   * empty outside the area and while the data it needs is still loading.
+   */
+  readouts?(lng: number, lat: number): LayerReading[];
 }
 
 /** Paint rain as saturation and ink and temperature as warmth from the two layers' own steps. */
@@ -65,6 +74,9 @@ interface Half {
   fitted: number[];
   table: SampleTable;
   reader: StepReader;
+  values: ValueReader;
+  notes: (step: number, cell: number) => string | null;
+  mask: () => ArrayLike<number> | null;
 }
 
 class Blend implements BlendView {
@@ -99,16 +111,27 @@ class Blend implements BlendView {
   private shownTime: string | null = null;
   private shownKey: string | null = null;
   private notedTime: string | null = null;
+  // Accepted pairs stay for the readout until their image is evicted.
+  private readonly paintedPairs = new Map<string, [Float32Array, Float32Array]>();
+  private displayedSteps: [number, number] | null = null;
+  private displayedKey: string | null = null;
+  private readonly readoutRows: LayerReading[] = [];
+  private readonly combined: LayerReading;
   private activePaint: AbortController | null = null;
 
   constructor([rain, temperature]: readonly [LayerDoc, LayerDoc], context: BlendContext) {
     this.context = context;
 
     const { map, openPiece, shift, slots } = context;
-    this.fade = new ImageCrossfade(BLEND_OPACITY, {
-      setImage: (slot, image) => setImage(map, this.fadeIds[slot], image),
-      setOpacities: (opacities) => setPairOpacities(map, this.fadeIds, opacities),
-    });
+    // Evicted images drop their value pairs, so hiding keeps the pairs it still shows.
+    this.fade = new ImageCrossfade(
+      BLEND_OPACITY,
+      {
+        setImage: (slot, image) => setImage(map, this.fadeIds[slot], image),
+        setOpacities: (opacities) => setPairOpacities(map, this.fadeIds, opacities),
+      },
+      (key) => this.paintedPairs.delete(key),
+    );
 
     const finer = rain.grid.res <= temperature.grid.res ? rain : temperature;
     const table = sampleTable(finer.grid, maxTextureSize(map), { preserveCoverage: true });
@@ -126,9 +149,17 @@ class Blend implements BlendView {
         fitted: layer.style.stops,
         table: layer === finer ? table : crossSampleTable(table, finer.grid, layer.grid),
         reader: fieldReader(layer, openPiece),
+        values: new ValueReader(layer.title, layer.units, rangeDecimals(layer)),
+        notes: createSourceNoteReader(layer, openPiece),
+        mask: lazyRead(() =>
+          openPiece(layer.data.href)
+            .then((opened) => readMask(opened, layer))
+            .catch(() => null),
+        ),
       };
     };
     this.halves = [halfOf(rain), halfOf(temperature)];
+    this.combined = { title: BLEND_TITLE, text: "", unit: "", sourceNote: null };
 
     addImagePair(map, this.fadeIds, finer.grid.bbox, shift, slots.fill, {
       "raster-resampling": "linear",
@@ -156,7 +187,14 @@ class Blend implements BlendView {
     if (!this.isShown) return;
 
     const nextKey = this.keyAt(next);
-    this.fade.frame(this.keyAt(time), nextKey, mix);
+    const fromKey = this.keyAt(time);
+    if (this.fade.frame(fromKey, nextKey, mix)) {
+      // The picture shows the incoming step from the fade midpoint on, once that step is painted.
+      const isNextHeld = nextKey === null || this.fade.holds(nextKey);
+      const showingNext = mix >= 0.5 && isNextHeld;
+      this.displayedSteps = showingNext ? this.stepsAt(next) : this.stepsAt(time);
+      this.displayedKey = showingNext ? nextKey : fromKey;
+    }
 
     const dominant = mix < 0.5 ? time : next;
 
@@ -220,6 +258,9 @@ class Blend implements BlendView {
     )
       return;
 
+    this.keepPaint(key, values);
+    this.displayedSteps = this.stepsAt(requestTime);
+    this.displayedKey = key;
     this.fade.show(key, () => image);
 
     // The hidden sources prepare under the zoom gate, so the first visible render skips them.
@@ -269,8 +310,75 @@ class Blend implements BlendView {
     return this.legendBox;
   }
 
+  /**
+   * One reading per half that holds the pointer cell, reusing one reading per half like the
+   * field views do. Halves outside the area or still loading report nothing.
+   */
+  readouts(lng: number, lat: number): LayerReading[] {
+    const steps = this.displayedSteps;
+    const key = this.displayedKey;
+    this.readoutRows.length = 0;
+    if (!this.isShown || !steps || key === null) return this.readoutRows;
+
+    const pair = this.paintedPairs.get(key);
+    if (!pair) return this.readoutRows;
+
+    for (let index = 0; index < this.halves.length; index++) {
+      const half = this.halves[index];
+      const step = steps[index];
+      if (step < 0) continue;
+
+      const mask = half.mask();
+      const cell =
+        mask === null ? null : areaCell(half.layer.grid, this.context.shift, lng, lat, mask);
+      if (cell === null) continue;
+
+      this.readoutRows.push(
+        half.values.read(
+          pair[index],
+          cell,
+          this.context.unitsOf(half.layer.id),
+          half.notes(step, cell),
+        ),
+      );
+    }
+
+    return this.readoutRows;
+  }
+
+  /**
+   * The halves combined into one row for callers that hold a single reading. Lenses prefer
+   * readouts, which keep each half's own title, unit and fallback note.
+   */
+  readout(lng: number, lat: number): LayerReading | null {
+    const rows = this.readouts(lng, lat);
+    if (rows.length === 0) return null;
+
+    let text = "";
+    let unit = "";
+    let notes = "";
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      const gap = index === 0 ? "" : " · ";
+      text += gap + row.text;
+      if (row.unit !== "") unit += (unit === "" ? "" : " · ") + row.unit;
+      if (row.sourceNote !== null && !hasNote(rows, index, row.sourceNote)) {
+        notes += (notes === "" ? "" : " · ") + row.sourceNote;
+      }
+    }
+    this.combined.text = text;
+    this.combined.unit = unit;
+    this.combined.sourceNote = notes === "" ? null : notes;
+
+    return this.combined;
+  }
+
   destroy() {
     this.alive = false;
+    this.displayedSteps = null;
+    this.displayedKey = null;
+    this.paintedPairs.clear();
+    this.readoutRows.length = 0;
     this.activePaint?.abort();
     this.activePaint = null;
     this.fade.invalidate();
@@ -280,15 +388,25 @@ class Blend implements BlendView {
 
   private refresh() {
     if (!this.isShown || this.shownTime === null) {
+      this.displayedSteps = null;
+      this.displayedKey = null;
       this.hide();
       return;
     }
 
     // A painted image shows at once, so a pause never waits on the decoded values.
     const key = this.keyAt(this.shownTime);
+    const selected = key !== null && this.fade.select(key);
 
-    if (key !== null && this.fade.select(key)) this.values = null;
-    else this.hide();
+    if (!selected) {
+      this.displayedSteps = null;
+      this.displayedKey = null;
+      this.hide();
+    } else {
+      this.values = null;
+      this.displayedSteps = this.stepsAt(this.shownTime);
+      this.displayedKey = key;
+    }
 
     void this.drawLatest(this.shownTime);
   }
@@ -427,6 +545,9 @@ class Blend implements BlendView {
     )
       return;
 
+    this.keepPaint(key, values);
+    this.displayedSteps = this.stepsAt(requestTime);
+    this.displayedKey = key;
     this.fade.show(key, () => image);
   }
 
@@ -447,9 +568,23 @@ class Blend implements BlendView {
     );
   }
 
+  // A painted pair stays for the readout, evicting the least recently used one past three.
+  private keepPaint(key: string, values: Float32Array[]) {
+    const pair = values as [Float32Array, Float32Array];
+    this.paintedPairs.delete(key);
+    this.paintedPairs.set(key, pair);
+
+    for (const kept of this.paintedPairs.keys()) {
+      if (this.paintedPairs.size <= MAX_PAINTED_PAIRS) break;
+      if (kept !== this.displayedKey && !this.fade.holds(kept)) this.paintedPairs.delete(kept);
+    }
+  }
+
   private async loadNext(time: string) {
     const stops = this.halves.map((half) => this.nativeStops(half));
+    const key = this.keyAt(time);
     const values = await this.readSteps(this.stepsAt(time), false);
+    if (key !== null) this.keepPaint(key, values);
     const image = await this.paintStepImage(values, stops, undefined);
 
     return () => image;
@@ -459,8 +594,11 @@ class Blend implements BlendView {
     return Promise.all(this.halves.map(({ reader }, index) => reader.read(steps[index], isUrgent)));
   }
 
-  private stepsAt(time: string) {
-    return this.halves.map(({ time: axis }) => stepAt(axis.values, axis.end, time));
+  private stepsAt(time: string): [number, number] {
+    return this.halves.map(({ time: axis }) => stepAt(axis.values, axis.end, time)) as [
+      number,
+      number,
+    ];
   }
 
   // The blend fades only between times where both halves have a step.
@@ -522,6 +660,15 @@ function sameStops(first: number[][], second: number[][]): boolean {
         && stops.every((stop, stopIndex) => stop === second[index][stopIndex]),
     )
   );
+}
+
+// A repeated fallback name joins once, so shared sources name themselves a single time.
+function hasNote(rows: readonly LayerReading[], index: number, note: string): boolean {
+  for (let seen = 0; seen < index; seen++) {
+    if (rows[seen].sourceNote === note) return true;
+  }
+
+  return false;
 }
 
 function cancelError(): Error {

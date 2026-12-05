@@ -78,11 +78,14 @@ stays cheap and simple. Each feature is checked for extensibility before users g
 A toolbar with three tools; Esc returns to Pointer.
 
 - **Pointer** (default): pan and zoom only, no data readout.
-- **Inspect:** a magnifying lens follows the cursor and shows every visible layer's value at that
+- **Inspect:** a lens follows the cursor and shows every switched-on layer's value at that
   spot, with units. On touch screens: press and drag.
-- **Marker:** click to pin a labelled marker. Each marker has a window that can be moved, resized
-  and collapsed; it shows that point's values at the scrubber's step and updates as the scrubber
-  moves. Later: a small chart of the full series.
+- **Marker:** click to pin a marker. Each marker has a colour and a letter (A-J) shared by its
+  pin and its window. Each window floats over the free map area or docks into a stack under the
+  toolbar; it can be moved, resized, collapsed, renamed, and deleted, and it shows that point's
+  values at the scrubber's step, updating as the scrubber moves. Markers ride share links as
+  `markers=lat:lng[:label]` (at most 10); window positions and dock state stay out of the link.
+  Later: a small chart of the full series.
 
 ### Data
 

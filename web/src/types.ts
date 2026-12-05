@@ -278,6 +278,7 @@ export interface DisplayTokens {
   dens: string; // `layer:multiple` entries, the dot density as a multiple of the default
   units: string; // `layer:unit` entries, the display unit for a convertible layer
   outline: string; // `on|off:colour:width`, the area outline with its width in pixels
+  markers?: string; // raw `lat:lng[:label]` items joined by commas, owned by display-state
   charts?: string; // compact base64url JSON of the chart slice, owned by charts/state
 }
 
@@ -435,6 +436,28 @@ export interface LayerMenu {
   readonly isDensityDefault?: boolean;
 }
 
+/** What one layer reports for a cell, ready to show. */
+export interface LayerReading {
+  title: string;
+  /** The value or class label, or a plain statement such as No data. */
+  text: string;
+  /** The display unit; empty for a class or a missing value. */
+  unit: string;
+  /** Where the value came from when that differs from the layer's main source, else null. */
+  sourceNote: string | null;
+}
+
+/** How a caller wants a layer to read a position. */
+export interface ReadoutOptions {
+  /** Reads at the detail the map draws by default, or at the finest detail the layer holds. */
+  detail?: "drawn" | "finest";
+  /**
+   * Called once when data the reading waited for has arrived, so the caller reads again. A view
+   * that needs no waiting never calls it, and a view that is destroyed drops it.
+   */
+  onReady?: () => void;
+}
+
 /** Own a drawn layer's controls and time axis along with its legend and teardown. */
 export interface LayerView {
   parts: Part[];
@@ -473,6 +496,13 @@ export interface LayerView {
   blocked?: { readonly reason: string | null; readonly changes: EventTarget };
   /** Soften the shade while a layer holds colour, so the colour stays readable under it. */
   setColourUnder?(isUnder: boolean): void;
+  /**
+   * What the drawn layer holds at a map position, read synchronously from memory. It is null
+   * outside the layer's area and while the data it needs is still loading, so a repeated call
+   * succeeds once that data arrives. A view without it has nothing to read. A view that fetches
+   * data on demand returns a Loading reading instead and calls `onReady` when the data arrives.
+   */
+  readout?(lng: number, lat: number, options?: ReadoutOptions): LayerReading | null;
   legend(): HTMLElement | null;
   destroy(): void;
 }

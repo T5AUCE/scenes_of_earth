@@ -18,12 +18,13 @@ registerHooks({
 import { entryStats, isPreloadDisabled } from "./dev-stats.ts";
 import { DEFAULT_OUTLINE, storeMapDetailsShown } from "./display-state.ts";
 import { REVEAL_MS } from "./entry-curtain.ts";
+import type { Draw, Hidden } from "./layers/allocate.ts";
 import { BORDER_DISPUTED_ID, BORDER_LINE_ID, BORDER_SOURCE_ID } from "./layers/borders.ts";
 import { INLAND_WATER_ID } from "./layers/geology-water.ts";
 import { currentScenePreload } from "./layers/tile-prefetch.ts";
 import { assertSameNode } from "./testing/dom-assert.ts";
 import type { TestMap } from "./testing/scene-mode-harness.ts";
-import type { Scene } from "./types.ts";
+import type { LayerView, Scene } from "./types.ts";
 
 // The shared harness omits mount arguments, so expose them only in this test module.
 const mountArgumentHooks = registerHooks({
@@ -34,9 +35,17 @@ const mountArgumentHooks = registerHooks({
     const source = decodeURIComponent(url.slice("data:text/javascript,".length));
     if (!source.includes("globalThis.sceneModeTest.onMount?.();")) return loaded;
 
+    // The stubbed mountScene exposes the real contract, so the lens can ask mounted views.
+    const withViews = source.includes("store: mountStore,")
+      ? source.replace(
+          "      return {\n        timeline,\n        layerIds,\n        store: mountStore,",
+          "      return {\n        views: globalThis.sceneModeTest?.mountViews ?? [],\n        get blend() { return globalThis.sceneModeTest?.mountBlend ?? null; },\n        timeline,\n        layerIds,\n        store: mountStore,",
+        )
+      : source;
+
     return {
       ...loaded,
-      source: source.replace(
+      source: withViews.replace(
         "globalThis.sceneModeTest.onMount?.();",
         "globalThis.sceneModeTest.onMount?.(slots);",
       ),
@@ -3937,6 +3946,450 @@ test("a units change after the stage keeps each layer's own range", async () => 
 
   assert.equal(harness.map.getLayer("contours")!.minzoom, 6);
   assert.deepEqual(moved, [["contours", MASK_ID], ...coastGroupMoves]);
+});
+
+test("the toolbar mounts on entry and resets on exit", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+
+  const harness = createHarness();
+  const stubDocument = globalThis.document as unknown as Record<string, unknown>;
+  const previousGetter = stubDocument.getElementById;
+  stubDocument.getElementById = (id: unknown) => (id === "scene-tools" ? bar : null);
+
+  try {
+    harness.enter();
+
+    assert.equal(bar.hidden, false);
+    assert.deepEqual(
+      [...bar.querySelectorAll("button")].map((button) => button.textContent),
+      ["Pointer", "Inspect", "Marker"],
+    );
+
+    const pressed = () =>
+      [...bar.querySelectorAll("button")].map((button) => button.getAttribute("aria-pressed"));
+    const pressM = () =>
+      window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "m" }));
+
+    // Shortcuts wait for the reveal while the entry lock holds the bar.
+    bar.setAttribute("inert", "");
+    pressM();
+    assert.deepEqual(pressed(), ["true", "false", "false"]);
+
+    bar.removeAttribute("inert");
+    pressM();
+    assert.deepEqual(pressed(), ["false", "false", "true"]);
+
+    harness.mode.exit();
+    await settle();
+
+    assert.equal(bar.hidden, true);
+    assert.equal(bar.childElementCount, 0);
+    assert.equal(window.document.body.className.includes("scene-tool"), false);
+  } finally {
+    if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
+    else stubDocument.getElementById = previousGetter;
+  }
+});
+
+test("the toolbar bar clears the badge and the column and hides during entry", () => {
+  const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+  const blocks = cssBlocks(sheet, "#scene-tools").join("\n");
+
+  // Below the status badge and ending where the right column starts.
+  assert.ok(blocks.includes("top: 40px"));
+  assert.ok(blocks.includes("right: 316px"));
+  assert.match(sheet, /#scene-tools\[hidden\]\s*\{\s*display:\s*none/);
+  assert.ok(
+    cssBlocks(sheet, "body.scene-entering #scene-tools").some((block) =>
+      block.includes("visibility: hidden"),
+    ),
+  );
+  assert.ok(sheet.includes("cursor: crosshair"));
+});
+
+test("the lens mounts on entry beside the toolbar and clears on exit", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+
+  const harness = createHarness();
+  const stubDocument = globalThis.document as unknown as Record<string, unknown>;
+  const previousGetter = stubDocument.getElementById;
+  const previousBody = stubDocument.body;
+  stubDocument.getElementById = (id: unknown) => (id === "scene-tools" ? bar : null);
+  stubDocument.body = window.document.body;
+
+  try {
+    harness.enter();
+
+    const lens = window.document.body.querySelector(".inspect-lens") as HTMLElement | null;
+    assert.ok(lens);
+    assert.equal(lens.hidden, true);
+
+    // Time and unit changes without a pointer position never show the lens.
+    harness.onTime!("2020-01-01", "2020-01");
+    harness.onUnits!("m", {}, ["relief"]);
+    assert.equal(lens.hidden, true);
+
+    // Switching tools without a pointer position keeps the lens hidden.
+    const inspect = [...bar.querySelectorAll("button")].find(
+      (button) => button.textContent === "Inspect",
+    )!;
+    inspect.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    assert.equal(lens.hidden, true);
+
+    harness.mode.exit();
+    await settle();
+
+    assert.equal(window.document.body.querySelector(".inspect-lens"), null);
+    for (const type of ["movestart", "moveend", "zoomstart", "zoomend"]) {
+      assert.equal(harness.map.listeners.get(type)?.size ?? 0, 0);
+    }
+  } finally {
+    if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
+    else stubDocument.getElementById = previousGetter;
+    stubDocument.body = previousBody;
+  }
+});
+
+test("the lens skips terrain with both parts off and keeps it for one drawn part", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const previousFrame = (globalThis as Record<string, unknown>).requestAnimationFrame;
+  const frames: (() => void)[] = [];
+  (globalThis as Record<string, unknown>).requestAnimationFrame = (callback: () => void) => {
+    frames.push(callback);
+    return frames.length;
+  };
+  context.after(() => {
+    (globalThis as Record<string, unknown>).requestAnimationFrame = previousFrame;
+  });
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+  const canvas = window.document.createElement("canvas");
+  window.document.body.append(canvas);
+
+  const samplerRequests: [number, number][] = [];
+  const terrainView = {
+    parts: [
+      { id: "terrain", label: "Relief", layerIds: ["terrain-relief"] },
+      { id: "terrain.contours", label: "Contours", layerIds: ["terrain-contour-lines"] },
+    ],
+    options: [],
+    time: null,
+    setTime: () => {},
+    readout: (lng: number, lat: number) => {
+      samplerRequests.push([lng, lat]);
+      return { title: "Terrain", text: "1,234", unit: "m", sourceNote: null };
+    },
+    legend: () => null,
+    destroy: () => {},
+  } as unknown as LayerView;
+  const draws = new Map<string, Draw | Hidden>();
+  const on = new Set<string>();
+
+  const harness = createHarness();
+  (harness as unknown as { mountViews: unknown }).mountViews = [terrainView];
+  (harness as unknown as { mountStore: unknown }).mountStore = {
+    getSnapshot: () => ({
+      allocation: { owner: null, draws, as: new Map() },
+      on,
+      display: {},
+      charts: {},
+    }),
+    subscribe: () => () => {},
+    dispatch: () => {},
+  };
+  harness.map.getCanvas = (() => canvas) as unknown as TestMap["getCanvas"];
+  harness.map.getContainer = (() => ({
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  })) as unknown as TestMap["getContainer"];
+  (
+    harness.map as unknown as {
+      unproject: (point: [number, number]) => { lng: number; lat: number };
+    }
+  ).unproject = ([x, y]) => ({ lng: x, lat: y });
+
+  const stubDocument = globalThis.document as unknown as Record<string, unknown>;
+  const previousGetter = stubDocument.getElementById;
+  const previousBody = stubDocument.body;
+  stubDocument.getElementById = (id: unknown) => (id === "scene-tools" ? bar : null);
+  stubDocument.body = window.document.body;
+
+  const flushFrames = () => {
+    for (const frame of frames.splice(0)) frame();
+  };
+  const movePointer = (clientX: number, clientY: number) => {
+    canvas.dispatchEvent(new window.MouseEvent("mousemove", { bubbles: true, clientX, clientY }));
+    flushFrames();
+  };
+  const rowTexts = () =>
+    [...window.document.body.querySelectorAll(".inspect-row")]
+      .filter((row) => !(row as HTMLElement).hidden)
+      .map((row) => [...row.querySelectorAll("span")].map((cell) => cell.textContent));
+  const emptyText = () => {
+    const empty = window.document.body.querySelector(".inspect-empty") as HTMLElement | null;
+    return empty && !empty.hidden ? empty.textContent : null;
+  };
+
+  try {
+    harness.enter();
+
+    const inspect = [...bar.querySelectorAll("button")].find(
+      (button) => button.textContent === "Inspect",
+    )!;
+    inspect.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+
+    // Both parts off: no Terrain row and no DEM request.
+    movePointer(100, 200);
+
+    assert.equal(samplerRequests.length, 0);
+    assert.deepEqual(rowTexts(), []);
+    assert.equal(emptyText(), "Outside the area");
+
+    // Contours alone keep the row and start one sampler request.
+    on.add("terrain.contours");
+    draws.set("terrain.contours", "contours");
+    movePointer(104, 204);
+
+    assert.deepEqual(rowTexts(), [["Terrain", "1,234 m", ""]]);
+    assert.equal(samplerRequests.length, 1);
+
+    // Relief alone keeps the row too.
+    on.delete("terrain.contours");
+    draws.delete("terrain.contours");
+    on.add("terrain");
+    draws.set("terrain", "shade");
+    movePointer(108, 208);
+
+    assert.deepEqual(rowTexts(), [["Terrain", "1,234 m", ""]]);
+    assert.equal(samplerRequests.length, 2);
+
+    // Switching both parts back off hides the row without another request.
+    on.delete("terrain");
+    draws.delete("terrain");
+    movePointer(112, 212);
+
+    assert.deepEqual(rowTexts(), []);
+    assert.equal(samplerRequests.length, 2);
+
+    // Leaving the map and exiting makes no further requests.
+    bar.dispatchEvent(new window.MouseEvent("mousemove", { bubbles: true }));
+    harness.mode.exit();
+    await settle();
+
+    assert.equal(samplerRequests.length, 2);
+  } finally {
+    if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
+    else stubDocument.getElementById = previousGetter;
+    stubDocument.body = previousBody;
+  }
+});
+
+test("the lens floats above the map without taking pointer events", () => {
+  const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+  const blocks = cssBlocks(sheet, ".inspect-lens").join("\n");
+
+  assert.ok(blocks.includes("position: fixed"));
+  assert.ok(blocks.includes("pointer-events: none"));
+  assert.match(sheet, /.inspect-lens\[hidden\]\s*\{\s*display:\s*none/);
+  assert.ok(
+    cssBlocks(sheet, "body.scene-entering .inspect-lens").some((block) =>
+      block.includes("visibility: hidden"),
+    ),
+  );
+});
+
+test("the marker dock stays above the time bar and footer", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+
+  const previous = {
+    document: globalThis.document,
+    history: globalThis.history,
+    getComputedStyle: globalThis.getComputedStyle,
+    window: (globalThis as Record<string, unknown>).window,
+    ResizeObserver: (globalThis as Record<string, unknown>).ResizeObserver,
+    Element: (globalThis as Record<string, unknown>).Element,
+    HTMLElement: (globalThis as Record<string, unknown>).HTMLElement,
+  };
+  context.after(() => {
+    Object.assign(globalThis, {
+      document: previous.document,
+      history: previous.history,
+      getComputedStyle: previous.getComputedStyle,
+    });
+    (globalThis as Record<string, unknown>).window = previous.window;
+    (globalThis as Record<string, unknown>).ResizeObserver = previous.ResizeObserver;
+    (globalThis as Record<string, unknown>).Element = previous.Element;
+    (globalThis as Record<string, unknown>).HTMLElement = previous.HTMLElement;
+  });
+
+  const INNER_HEIGHT_PX = 800;
+  const TIME_BAR_BOTTOM_PX = 28;
+  let footerHeight = 40;
+  let barHeight = 50;
+  const values: Record<string, string> = {};
+  let update: (() => void) | null = null;
+  class DockingElement {
+    constructor(private readonly kind: string) {}
+
+    getBoundingClientRect() {
+      const height = this.kind === "footer" ? footerHeight : barHeight;
+      const top =
+        this.kind === "footer"
+          ? INNER_HEIGHT_PX - height
+          : INNER_HEIGHT_PX - TIME_BAR_BOTTOM_PX - height;
+      return { top, bottom: top + height, height, left: 8, right: 400, width: 392 };
+    }
+  }
+  const footer = new DockingElement("footer");
+  const timeBar = new DockingElement("bar") as unknown as HTMLElement;
+
+  (globalThis as Record<string, unknown>).Element = DockingElement;
+  (globalThis as Record<string, unknown>).HTMLElement = DockingElement;
+  (globalThis as Record<string, unknown>).window = {
+    innerHeight: INNER_HEIGHT_PX,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  (globalThis as Record<string, unknown>).ResizeObserver = class {
+    constructor(callback: () => void) {
+      update = callback;
+    }
+
+    observe() {}
+    disconnect() {}
+  };
+
+  const harness = createHarness();
+  harness.roots.timeBar = timeBar;
+  Object.assign(globalThis, {
+    document: {
+      body: window.document.body,
+      createElement: (tag: string) => window.document.createElement(tag),
+      documentElement: {
+        style: {
+          setProperty: (name: string, value: string) => {
+            values[name] = value;
+          },
+        },
+      },
+      getElementById: (id: unknown) => (id === "scene-tools" ? bar : null),
+      querySelector: (selector: string) =>
+        selector === ".maplibregl-ctrl-bottom-left" ? footer : null,
+    },
+    history: { state: null, replaceState() {}, pushState() {}, back() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "#faf8f3" }),
+  });
+
+  harness.enter();
+  harness.data.resolve();
+  harness.geometry.resolve(FEATURE);
+  await settle();
+
+  // The footer and the time bar both clear the tall dock stack on the left.
+  assert.equal(values["--marker-dock-bottom"], "86px");
+
+  footerHeight = 100;
+  update!();
+
+  assert.equal(values["--marker-dock-bottom"], "108px");
+
+  const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+  const dock = cssBlocks(sheet, "#marker-dock").join("\n");
+
+  assert.ok(dock.includes("overflow: auto"));
+  assert.ok(dock.includes("var(--marker-dock-bottom"));
+
+  harness.mode.exit();
+  await settle();
+});
+
+test("markers mount from the store, refresh on time and clear on exit", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+
+  const harness = createHarness();
+  const stubDocument = globalThis.document as unknown as Record<string, unknown>;
+  const previousGetter = stubDocument.getElementById;
+  const previousBody = stubDocument.body;
+  stubDocument.getElementById = (id: unknown) => (id === "scene-tools" ? bar : null);
+  stubDocument.body = window.document.body;
+
+  try {
+    harness.enter();
+    harness.data.resolve();
+    harness.geometry.resolve(FEATURE);
+    await settle();
+
+    const store = harness.mountStore as {
+      dispatch(action: { kind: string; update(display: never): void }): void;
+      getSnapshot(): { display: { markers?: { lat: number; lng: number; label: string }[] } };
+    };
+    const markerButton = () =>
+      [...bar.querySelectorAll("button")].find((button) => button.textContent === "Marker")!;
+
+    assert.equal(window.document.body.querySelector(".marker-window"), null);
+
+    store.dispatch({
+      kind: "display",
+      update: (display) => {
+        (display as { markers: unknown }).markers = [{ lat: 0, lng: 37, label: "" }];
+      },
+    });
+
+    const win = window.document.body.querySelector(".marker-window") as HTMLElement | null;
+    assert.ok(win);
+    assert.equal(win.querySelector(".marker-name")?.textContent, "A");
+
+    store.dispatch({
+      kind: "display",
+      update: (display) => {
+        (display as { markers: unknown }).markers = Array.from({ length: 10 }, (_, index) => ({
+          lat: 0,
+          lng: 33 + index,
+          label: "",
+        }));
+      },
+    });
+
+    assert.equal(markerButton().title, "10 markers at most");
+
+    // Time and unit changes without marker edits keep the windows and re-read them.
+    harness.onTime!("2020-01-01", "2020-01");
+    harness.onUnits!("m", {}, ["relief"]);
+    assert.ok(window.document.body.querySelector(".marker-window"));
+
+    harness.mode.exit();
+    await settle();
+
+    assert.equal(window.document.body.querySelector(".marker-window"), null);
+    assert.equal(bar.childElementCount, 0);
+  } finally {
+    if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
+    else stubDocument.getElementById = previousGetter;
+    stubDocument.body = previousBody;
+  }
 });
 
 /** A harness whose landing and curtain wait for the test, so each phase can be inspected. */

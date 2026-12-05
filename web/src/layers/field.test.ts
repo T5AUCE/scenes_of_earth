@@ -20,18 +20,19 @@ const hooks = registerHooks({
   },
 });
 const { createSeriesView } = await import("./field.ts").finally(() => hooks.deregister());
+const { createSourceNoteReader } = await import("./field-reader.ts");
 
 function mockModule(specifier: string) {
   switch (specifier) {
     case "../data":
       return `
         export const arrayDoc = () => ({ path: "value" });
-        export const chunkSpans = () => [];
+        export const chunkSpans = () => [{ href: "chunk", index: 0, count: 1 }];
         export const decode = () => null;
         export const decodeInSlices = async (raw) => raw;
         export const isCancel = (error) => error?.name === "AbortError";
         export const yieldToBrowser = async () => {};
-        export const readArray = async () => null;
+        export const readArray = async () => globalThis.sourceCodes ?? null;
         export const readSteps = async () => [];
         export const readMask = async () => globalThis.fieldMask;
       `;
@@ -865,6 +866,240 @@ async function showDotsStep(view: ReturnType<typeof createSeriesView>, flush: ()
   await flush();
   view.setFrame!(TIMES[0], TIMES[1], 0);
 }
+
+test("the readout reports the drawn step's cell value with its unit", async () => {
+  const { view, flush } = mountWithEncodings([COMPLETE, HAS_NO_DATA], ["ramp"]);
+  await showFirstStep(view, flush);
+  view.readout!(0.5, 1.5);
+  await flush();
+
+  assert.deepEqual(view.readout!(0.5, 1.5), {
+    title: "Rainfall",
+    text: "1",
+    unit: "mm",
+    sourceNote: null,
+  });
+  assert.equal(view.readout!(1.5, 0.5)?.text, "4");
+  assert.equal(view.readout!(2, 0)?.text, "4");
+
+  view.setTime(TIMES[1]);
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5)?.text, "No data");
+  assert.equal(view.readout!(0.5, 1.5)?.unit, "");
+});
+
+const READOUT_STEPS = [
+  [1, 2, 3, 4],
+  [10, 20, 30, 40],
+  [100, 200, 300, 400],
+];
+
+// The first call starts the lazy area mask read, which a later call then finds loaded.
+async function startReadout(view: ReturnType<typeof createSeriesView>, flush: () => Promise<void>) {
+  view.readout!(0.5, 1.5);
+  await flush();
+}
+
+function readoutText(view: ReturnType<typeof createSeriesView>) {
+  return view.readout!(0.5, 1.5)?.text;
+}
+
+test("a colour readout follows the step the fade displays and not the one that loaded", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush);
+  await startReadout(view, flush);
+
+  view.setFrame!(TIMES[0], TIMES[1], 0.25);
+  assert.equal(readoutText(view), "1");
+
+  view.setFrame!(TIMES[0], TIMES[1], 0.75);
+  assert.equal(readoutText(view), "10");
+
+  view.setFrame!(TIMES[0], TIMES[1], 1);
+  assert.equal(readoutText(view), "10");
+
+  view.setTime(TIMES[1]);
+  await flush();
+  assert.equal(readoutText(view), "10");
+
+  view.setFrame!(TIMES[1], TIMES[2], 0.75);
+  assert.equal(readoutText(view), "10");
+});
+
+test("a readout keeps the displayed step while the next step's paint is delayed", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush, false);
+  await startReadout(view, flush);
+  assert.equal(readoutText(view), "1");
+
+  view.setTime(TIMES[1]);
+  assert.equal(readoutText(view), "1");
+
+  await flush();
+  assert.equal(readoutText(view), "10");
+});
+
+test("a readout asked before the area mask loads calls back once when it has", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush);
+  let calls = 0;
+  const onReady = () => calls++;
+
+  assert.equal(view.readout!(0.5, 1.5, { onReady }), null);
+  assert.equal(view.readout!(0.5, 1.5, { onReady }), null);
+  await flush();
+
+  assert.equal(calls, 1);
+  assert.equal(view.readout!(0.5, 1.5, { onReady })?.text, "1");
+  assert.equal(calls, 1);
+});
+
+test("a readout asked before any paint calls back once when the paint is shown", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  view.show("colour");
+  let calls = 0;
+  const onReady = () => calls++;
+
+  assert.equal(view.readout!(0.5, 1.5, { onReady }), null);
+  assert.equal(view.readout!(0.5, 1.5, { onReady }), null);
+  view.setFrame!(TIMES[0], TIMES[1], 0);
+  await flush();
+
+  assert.equal(calls, 1);
+});
+
+test("a readout on old values calls back once when the replacement paint lands", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush, false);
+  await startReadout(view, flush);
+  let calls = 0;
+  const onReady = () => calls++;
+
+  view.setTime(TIMES[1]);
+
+  assert.equal(view.readout!(0.5, 1.5, { onReady })?.text, "1");
+  assert.equal(view.readout!(0.5, 1.5, { onReady })?.text, "1");
+  assert.equal(calls, 0);
+
+  await flush();
+
+  assert.equal(calls, 1);
+  assert.equal(view.readout!(0.5, 1.5, { onReady })?.text, "10");
+  assert.equal(calls, 1);
+});
+
+test("a source note read calls back once when its chunk of codes arrives", async () => {
+  const layer = {
+    id: "rain",
+    fallback_sources: [{ name: "ERA5" }],
+    time: { chunks: [{ href: "chunk", first: 0, count: 3 }] },
+    arrays: { source: { path: "source" } },
+  } as unknown as LayerDoc;
+  Object.assign(globalThis, { sourceCodes: Uint8Array.of(1, 2, 3, 1) });
+  const noteOf = createSourceNoteReader(layer, async () => ({}) as never);
+  let calls = 0;
+  const onReady = () => calls++;
+
+  try {
+    assert.equal(noteOf(0, 1, onReady), null);
+    assert.equal(noteOf(0, 1, onReady), null);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    assert.equal(calls, 1);
+    assert.equal(noteOf(0, 1, onReady), "ERA5");
+    assert.equal(calls, 1);
+  } finally {
+    Reflect.deleteProperty(globalThis, "sourceCodes");
+  }
+});
+
+test("a readout never shows a step whose paint was aborted by a newer one", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush, false);
+  await startReadout(view, flush);
+
+  view.setTime(TIMES[1]);
+  view.setTime(TIMES[2]);
+  assert.equal(readoutText(view), "1");
+
+  await flush();
+  assert.equal(readoutText(view), "100");
+});
+
+test("a readout survives hiding and returning to a retained step", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush);
+  await startReadout(view, flush);
+
+  view.setTime("2000-01-01");
+  assert.equal(view.readout!(0.5, 1.5), null);
+
+  view.setTime(TIMES[0]);
+  assert.equal(readoutText(view), "1");
+});
+
+test("a dots readout follows the displayed step through a fade", async () => {
+  const { view, flush } = mountField(READOUT_STEPS);
+  await showDotsStep(view, flush);
+  await startReadout(view, flush);
+
+  view.setFrame!(TIMES[0], TIMES[1], 0.25);
+  assert.equal(readoutText(view), "1");
+
+  view.setFrame!(TIMES[0], TIMES[1], 0.75);
+  assert.equal(readoutText(view), "10");
+});
+
+test("an isoline readout follows the displayed step through a fade", async () => {
+  const { view, flush } = mountIsolineField(READOUT_STEPS);
+  view.show("isolines");
+  view.setTime(TIMES[0]);
+  await flush();
+  await prepareStep(view, flush, TIMES[1]);
+  await startReadout(view, flush);
+  view.setFrame!(TIMES[0], TIMES[1], 0);
+
+  view.setFrame!(TIMES[0], TIMES[1], 0.25);
+  assert.equal(readoutText(view), "1");
+
+  view.setFrame!(TIMES[0], TIMES[1], 0.75);
+  assert.equal(readoutText(view), "10");
+});
+
+test("repeated readouts reuse one reading object and its text", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"]);
+  await showFirstStep(view, flush);
+  await startReadout(view, flush);
+
+  const first = view.readout!(0.5, 1.5);
+  const again = view.readout!(0.5, 1.5);
+  const other = view.readout!(1.5, 1.5);
+
+  assert.equal(again, first);
+  assert.equal(other, first);
+  assert.equal(other?.text, "2");
+});
+
+test("the readout is empty outside the grid, outside the area and before a step is drawn", async () => {
+  const { view, flush } = mountWithEncodings([COMPLETE], ["ramp"]);
+  (globalThis as Record<string, unknown>).fieldMask = Uint8Array.of(1, 0, 1, 1);
+
+  assert.equal(view.readout!(0.5, 1.5), null);
+
+  await showFirstStep(view, flush);
+  view.readout!(0.5, 1.5);
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5)?.text, "1");
+  assert.equal(view.readout!(1.5, 1.5), null);
+  assert.equal(view.readout!(2.5, 1.5), null);
+  assert.equal(view.readout!(0.5, 2.5), null);
+
+  view.show(null);
+
+  assert.equal(view.readout!(0.5, 1.5), null);
+});
 
 async function showFirstStep(
   view: ReturnType<typeof createSeriesView>,

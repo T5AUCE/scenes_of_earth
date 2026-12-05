@@ -81,6 +81,11 @@ export function chunkSpans(chunks: readonly ChunkDoc[], first: number, count: nu
   return spans;
 }
 
+/** The chunk that holds one step, with the step's index inside that chunk. */
+export function chunkAt(chunks: readonly ChunkDoc[], step: number): ChunkSpan {
+  return chunkSpans(chunks, step, 1)[0];
+}
+
 /** Reads a selection of one array from the bundle's Zarr store. */
 export async function readArray(store: Store, path: string, selection: (number | null)[]) {
   const array = await openedArray(store, path);

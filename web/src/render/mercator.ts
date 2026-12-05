@@ -182,6 +182,44 @@ export function worldShift([west, , east]: Bbox) {
   return isEastOfAntimeridian ? -WORLD_WIDTH_DEG : 0;
 }
 
+/**
+ * The index of the grid cell under a map position, or null outside the grid. The longitude is the
+ * map's, so it carries the scene's world shift and may lie in any world copy. Edges count as
+ * inside, and a grid may reach east of 180.
+ */
+export function gridCell(grid: Grid, shift: number, lng: number, lat: number): number | null {
+  const [west, south, east, north] = grid.bbox;
+  const width = east - west;
+  const tolerance = (width / grid.nx) * CELL_EDGE_TOLERANCE_CELLS;
+  const eastOffset = offsetWithinWidth(lng - shift - west, width, tolerance);
+  if (eastOffset === null) return null;
+
+  const columnPosition = (eastOffset / width) * grid.nx;
+  const rowPosition = ((north - lat) / (north - south)) * grid.ny;
+  const isInside =
+    rowPosition >= -CELL_EDGE_TOLERANCE_CELLS && rowPosition <= grid.ny + CELL_EDGE_TOLERANCE_CELLS;
+  if (!isInside) return null;
+
+  const column = Math.min(grid.nx - 1, Math.floor(columnPosition + CELL_EDGE_TOLERANCE_CELLS));
+  const row = Math.min(grid.ny - 1, Math.floor(rowPosition + CELL_EDGE_TOLERANCE_CELLS));
+
+  return Math.max(0, row) * grid.nx + Math.max(0, column);
+}
+
+// An offset already in the grid keeps its exact value, because adding a world width would round it.
+function offsetWithinWidth(offset: number, width: number, tolerance: number): number | null {
+  if (offset >= -tolerance && offset <= width + tolerance) return offset;
+
+  const wrapped = wrapToWorld(offset);
+  if (wrapped <= width + tolerance) return wrapped;
+
+  return wrapped - WORLD_WIDTH_DEG >= -tolerance ? 0 : null;
+}
+
+function wrapToWorld(degrees: number) {
+  return ((degrees % WORLD_WIDTH_DEG) + WORLD_WIDTH_DEG) % WORLD_WIDTH_DEG;
+}
+
 /** Coordinates moved east by degrees, at any nesting depth. */
 export function shiftLongitudes(coordinates: Coordinates, degrees: number): Coordinates {
   if (typeof coordinates[0] === "number") {

@@ -638,3 +638,15 @@ function useBlockedStorage() {
     localStorage: { getItem: blocked, setItem: blocked, removeItem: blocked },
   });
 }
+
+test("markers count toward the oversized complete URL", () => {
+  const fitting = `?scene=0123456789abcdef0123&markers=${"1:2,".repeat(100)}1:2`;
+
+  assert.ok(fitting.length < MAX_COMPLETE_URL_CHARS);
+  assert.equal(isCompleteUrlOversized(fitting), false);
+
+  const oversized = `?scene=0123456789abcdef0123&markers=${"1:2,".repeat(2100)}1:2`;
+
+  assert.ok(oversized.length > MAX_COMPLETE_URL_CHARS);
+  assert.equal(isCompleteUrlOversized(oversized), true);
+});

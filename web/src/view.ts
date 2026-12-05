@@ -158,6 +158,7 @@ export function mountScene(
     loadStoredDensities(),
     loadStoredUnits(),
     loadStoredOutline(),
+    scene.area.bbox,
   );
 
   if (dropped) addNote(DROPPED_NOTE);
@@ -316,7 +317,19 @@ export function mountScene(
     prepareEntryLayers(sceneStore, views, blend, timeline, getTime(), signal);
 
   // The try block assigns the store, so reaching here means it exists.
-  return { unmount, addNote, timeline, layerIds, store: sceneStore, prepareEntry };
+  // The Inspect lens asks the live views; blend is read through a getter because it is replaced.
+  return {
+    unmount,
+    addNote,
+    timeline,
+    layerIds,
+    store: sceneStore,
+    prepareEntry,
+    views,
+    get blend() {
+      return blend;
+    },
+  };
 }
 
 /** What entry prepared, so staging can check that nothing changed since. */

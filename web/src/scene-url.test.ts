@@ -48,6 +48,7 @@ test("a scene link reads the time and ignores a malformed one", () => {
       dens: "",
       units: "",
       outline: "",
+      markers: "",
       charts: "",
     },
   });
@@ -98,6 +99,7 @@ test("display params round trip through the address", () => {
     dens: "",
     units: "",
     outline: "",
+    markers: "",
     charts: "",
   });
 });
@@ -324,4 +326,46 @@ test("a request link asks for a boundary scene with its months", () => {
     area: { type: "boundary", id: "ovt:NAIROBI" },
     layers: ["chirps_monthly", "terrain"],
   });
+});
+
+test("the markers param keeps its raw encoding so labels survive the carriage", () => {
+  const token = "-1.2921:36.8219:Nairobi%20gauge";
+  const route = routeFor(`?scene=${id}&markers=${token}`, null) as { display: { markers: string } };
+
+  assert.equal(route.display.markers, token);
+  assert.equal(
+    (routeFor(`?scene=${id}`, null) as { display: { markers: string } }).display.markers,
+    "",
+  );
+});
+
+test("labels with commas, colons, percent signs and ampersands survive the carriage", () => {
+  const token = `1:2:${encodeURIComponent("a,b:c%d&e")}`;
+  const route = routeFor(`?scene=${id}&markers=${token}`, null) as { display: { markers: string } };
+
+  assert.equal(route.display.markers, token);
+});
+
+test("repeated markers parameters join in order", () => {
+  const route = routeFor(`?scene=${id}&markers=1:2&markers=3:4:x`, null) as {
+    display: { markers: string };
+  };
+
+  assert.equal(route.display.markers, "1:2,3:4:x");
+});
+
+test("chart commits keep the raw markers separators instead of re-encoding them", () => {
+  const token = "-1.2921:36.8219:Nairobi%20gauge";
+  const url = withChartsToken(`?scene=${id}&markers=${token}`, "abc-_123");
+
+  assert.ok(url.includes(`markers=${token}`));
+
+  const route = routeFor(url, null) as { display: { markers: string } };
+
+  assert.equal(route.display.markers, token);
+
+  const removed = withChartsToken(url, null);
+
+  assert.ok(removed.includes(`markers=${token}`));
+  assert.ok(!removed.includes("charts"));
 });
