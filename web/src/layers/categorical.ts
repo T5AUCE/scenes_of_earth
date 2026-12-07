@@ -88,6 +88,9 @@ class CategoricalView implements LayerView {
   private present = new Set<number>();
   private hasHatched = false;
   private isDrawn = true;
+  private loadFailed = false;
+  private readonly hiddenLoading: LayerReading;
+  private readonly hiddenMissing: LayerReading;
   private readonly expandedGroups = new Set<string>();
   private palette: string;
   private colors;
@@ -141,8 +144,14 @@ class CategoricalView implements LayerView {
       },
     ];
 
+    this.hiddenLoading = { title: layer.title, text: "Loading", unit: "", sourceNote: null };
+    this.hiddenMissing = { title: layer.title, text: "No data", unit: "", sourceNote: null };
+
     this.mount();
     this.ready = this.load();
+    this.ready.then(undefined, () => {
+      this.loadFailed = true;
+    });
   }
 
   private createEdgesMenu(): EdgesMenu {
@@ -533,10 +542,20 @@ class CategoricalView implements LayerView {
 
   readout(lng: number, lat: number, options?: ReadoutOptions): LayerReading | null {
     const { layer, shift } = this.context;
+    const showHidden = options?.showHidden === true;
+    // An unreadable layer ends here, so failed reads stop instead of registering again.
+    if (showHidden && this.loadFailed) return this.hiddenMissing;
     const ids = this.storedIds(options?.onReady);
     // One notification is enough: the re-read then asks for the mask if it is still missing.
     const mask = this.areaMask(ids ? options?.onReady : undefined);
-    if (!ids || !this.isDrawn) return null;
+    if (!ids || !this.isDrawn) {
+      // Hidden layers reuse stored ids without drawing, staying empty outside the area.
+      if (!showHidden) return null;
+      if (!ids || !mask) return this.hiddenLoading;
+      const hiddenCell = areaCell(layer.grid, shift, lng, lat, mask);
+      if (hiddenCell === null) return null;
+      return this.classReader.read(ids[hiddenCell]);
+    }
 
     const cell = areaCell(layer.grid, shift, lng, lat, mask);
     if (cell === null) return null;

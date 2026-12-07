@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 
-import type { LayerDoc } from "../types.ts";
+import type { LayerDoc, ReadoutOptions } from "../types.ts";
 import { differingPeriodNote, missingStepNote } from "./allocate.ts";
 
 const hooks = registerHooks({
@@ -722,6 +722,172 @@ test("readouts stay empty outside the mask, while hidden, and before paint", asy
   } finally {
     Reflect.deleteProperty(globalThis, "blendMask");
   }
+});
+
+test("hidden readouts decode on demand while Show all layers asks", async () => {
+  const { view, flush } = mountFadingBlend();
+  Object.assign(globalThis, { blendMask: Uint8Array.of(1, 0, 1, 1) });
+
+  try {
+    view.show("colour");
+    view.setTime(FADE_TIMES[0]);
+    await flush();
+    view.show(null);
+
+    assert.deepEqual(view.readouts!(0.5, 1.5), []);
+
+    let calls = 0;
+    const hiddenOptions: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["Loading", "Loading"],
+    );
+
+    await flush();
+
+    assert.ok(calls >= 1);
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["1", "1"],
+    );
+    assert.deepEqual(view.readouts!(0.5, 1.5), []);
+    assert.equal(view.readouts!(1.5, 1.5, hiddenOptions).length, 0);
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendMask");
+  }
+});
+
+const SILENT_TIMES = ["2026-06-01", "2026-07-01", "2026-08-01", "2026-09-01"];
+
+test("silent loads evict past keys so a revisit loads anew", async () => {
+  const { view, flush } = mountFadingBlend(SILENT_TIMES, SILENT_TIMES, "2026-10-01");
+  view.show("colour");
+  view.setTime(SILENT_TIMES[0]);
+  await flush();
+  view.show(null);
+
+  const hiddenOptions: ReadoutOptions = { showHidden: true };
+  for (const time of SILENT_TIMES) {
+    view.setTime(time);
+    view.readouts!(0.5, 1.5, hiddenOptions);
+    await flush();
+  }
+
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+    ["1", "1"],
+  );
+
+  // The first key fell out of the bounded cache, so revisiting loads it anew.
+  view.setTime(SILENT_TIMES[0]);
+
+  let calls = 0;
+  const counting: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5, counting).map((row) => row.text),
+    ["Loading", "Loading"],
+  );
+
+  await flush();
+
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5, counting).map((row) => row.text),
+    ["1", "1"],
+  );
+});
+
+test("a stale silent load stays cached while the current time notifies", async () => {
+  const { view, flush } = mountFadingBlend();
+  Object.assign(globalThis, {
+    blendStepValues: {
+      rain: [Float32Array.of(1, 2, 3, 4), Float32Array.of(10, 20, 30, 40)],
+      temperature: [Float32Array.of(5, 5, 5, 5), Float32Array.of(50, 50, 50, 50)],
+    },
+  });
+
+  try {
+    view.show("colour");
+    view.setTime(FADE_TIMES[0]);
+    await flush();
+    view.show(null);
+
+    const hiddenOptions: ReadoutOptions = { showHidden: true };
+    view.readouts!(0.5, 1.5, hiddenOptions);
+    view.setTime(FADE_TIMES[1]);
+    await flush();
+
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["Loading", "Loading"],
+    );
+
+    await flush();
+
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["10", "50"],
+    );
+
+    // The late first key stayed cached, so returning to it reads at once.
+    view.setTime(FADE_TIMES[0]);
+
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["1", "5"],
+    );
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendStepValues");
+  }
+});
+
+test("a rejected mask ends hidden reads with No data and no callbacks", async () => {
+  Object.assign(globalThis, { blendMask: Promise.reject(new Error("mask unreadable")) });
+  const { view, flush } = mountFadingBlend();
+
+  try {
+    view.show("colour");
+    view.setTime(FADE_TIMES[0]);
+    await flush();
+    view.show(null);
+
+    let calls = 0;
+    const hiddenOptions: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["No data", "No data"],
+    );
+
+    await flush();
+
+    assert.equal(calls, 0);
+    assert.deepEqual(
+      view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+      ["No data", "No data"],
+    );
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendMask");
+  }
+});
+
+test("a hidden readout reports a failed half as No data without throwing", async () => {
+  const { view, flush } = mountFadingBlend();
+  Object.assign(globalThis, { failedSteps: new Set([0]) });
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  view.show(null);
+
+  const hiddenOptions: ReadoutOptions = { showHidden: true };
+  view.readouts!(0.5, 1.5, hiddenOptions);
+  await flush();
+
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5, hiddenOptions).map((row) => row.text),
+    ["No data", "No data"],
+  );
 });
 
 test("hidden and shown again reads the retained image without waiting for a pending step", async () => {

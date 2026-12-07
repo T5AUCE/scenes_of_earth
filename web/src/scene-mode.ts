@@ -361,7 +361,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     entryPanel?.setInert(isLocked);
   }
 
-  // The toolbar lives in its own bar, so it mounts beside the column and dies with the scene.
+  // The toolbar mounts beside the column, dies with the scene, and stays visit-only.
   function mountToolbar() {
     toolbar?.destroy();
     toolbar = null;
@@ -371,6 +371,10 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
 
     root.hidden = false;
     toolbar = mountSceneTools(root);
+    toolbar.subscribeOptions(() => {
+      lens?.refresh();
+      markers?.refresh();
+    });
   }
 
   // The lens floats over the map while Inspect is active, reading the mounted scene's views.
@@ -395,7 +399,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     }
   }
 
-  // The markers read the same switched-on views at the scrubber step with finest detail.
+  // The markers read the same lens views at the scrubber step with finest detail.
   function mountMarkers(scene: Scene, mounted: Pick<ReturnType<typeof mountScene>, "store">) {
     markers?.destroy();
     markers = null;
@@ -419,7 +423,7 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     }
   }
 
-  // The lens asks only switched-on views that still draw, reading the live snapshot.
+  // Show all layers lists every view, with hidden ones reading on demand instead.
   function viewsProvider(
     mounted: Pick<ReturnType<typeof mountScene>, "views" | "blend" | "store">,
   ) {
@@ -428,6 +432,30 @@ export function createSceneMode(map: MapLibreMap, roots: SceneRoots) {
     return (): LayerView[] => {
       readable.length = 0;
       const { allocation, on } = mounted.store.getSnapshot();
+
+      if (toolbar?.showAllLayers) {
+        const blend = mounted.blend;
+        // A drawing blend covers its two inputs, while a hidden one leaves them in.
+        if (blend && typeof allocation.draws.get(BLEND) === "string" && blend.inputIds) {
+          const first = blend.inputIds[0];
+          const second = blend.inputIds[1];
+          for (const view of mounted.views) {
+            let covered = false;
+            for (const part of view.parts) {
+              if (part.id === first || part.id === second) {
+                covered = true;
+                break;
+              }
+            }
+            if (!covered) readable.push(view);
+          }
+          readable.push(blend);
+          return readable;
+        }
+
+        for (const view of mounted.views) readable.push(view);
+        return readable;
+      }
 
       for (const view of mounted.views) {
         if (isViewReadable(view, allocation.draws, on)) readable.push(view);

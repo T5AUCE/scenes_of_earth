@@ -13,7 +13,7 @@ import {
 } from "../gpu/class-field-shaders.ts";
 import { classColors, rgbToHex } from "../render/palettes.ts";
 import { smoothClassIds } from "../render/smooth-classes.ts";
-import type { Bbox, LayerContext } from "../types.ts";
+import type { Bbox, LayerContext, ReadoutOptions } from "../types.ts";
 
 const viewHooks = registerHooks({
   resolve(specifier, context, next) {
@@ -682,6 +682,61 @@ test("the readout reports the stored class where the drawn ids hide it", async (
   } finally {
     harness.cleanup();
     Reflect.deleteProperty(globalThis, "__mask");
+    Reflect.deleteProperty(globalThis, "__values");
+  }
+});
+
+test("a hidden readout answers while Show all layers asks", async () => {
+  (globalThis as { __mask?: Uint8Array }).__mask = Uint8Array.of(1, 1, 1, 0);
+  (globalThis as { __values?: Float32Array }).__values = Float32Array.of(10, 80, 7, 10);
+
+  const harness = createViewHarness(false, undefined, "esa_worldcover", WATER_CLASSES);
+
+  try {
+    const view = createCategoricalView(harness.context);
+    await view.ready;
+    view.show(null);
+
+    assert.equal(view.readout!(36.25, -1.25), null);
+
+    let calls = 0;
+    const hiddenOptions: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+    assert.equal(view.readout!(36.25, -1.25, hiddenOptions)?.text, "Loading");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.ok(calls >= 1);
+    assert.equal(view.readout!(36.25, -1.25, hiddenOptions)?.text, "Tree cover");
+    assert.equal(view.readout!(36.25, -1.25), null);
+    assert.equal(view.readout!(36.75, -1.75, hiddenOptions), null);
+    assert.equal(view.readout!(36.25, -1.75, hiddenOptions)?.text, "No data");
+
+    view.destroy();
+  } finally {
+    harness.cleanup();
+    Reflect.deleteProperty(globalThis, "__mask");
+    Reflect.deleteProperty(globalThis, "__values");
+  }
+});
+
+test("a hidden readout with an unreadable layer reports No data", async () => {
+  (globalThis as { __values?: unknown }).__values = Promise.reject(new Error("unreadable"));
+
+  const harness = createViewHarness(false, undefined, "esa_worldcover", WATER_CLASSES);
+
+  try {
+    const view = createCategoricalView(harness.context);
+    await view.ready.catch(() => {});
+    view.show(null);
+
+    const hiddenOptions: ReadoutOptions = { showHidden: true };
+
+    assert.equal(view.readout!(36.25, -1.25, hiddenOptions)?.text, "No data");
+
+    view.destroy();
+  } finally {
+    harness.cleanup();
     Reflect.deleteProperty(globalThis, "__values");
   }
 });

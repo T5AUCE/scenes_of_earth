@@ -580,6 +580,48 @@ body.scene-flying #panel {
   text-decoration: underline;
 }
 
+/* The Options menu holds visit-only switches, with room for later settings. */
+.scene-options {
+  position: relative;
+  margin-left: auto;
+}
+
+.scene-options-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 2;
+  min-width: 180px;
+  padding: 4px;
+  border-radius: 4px;
+  background: var(--panel-background);
+  box-shadow: var(--panel-outline);
+}
+
+.scene-options-menu[hidden] {
+  display: none;
+}
+
+.scene-options-menu button[role="menuitemcheckbox"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.scene-options-menu button[role="menuitemcheckbox"][aria-checked="true"]::before {
+  content: "✓";
+  width: 14px;
+}
+
+.scene-options-menu button[role="menuitemcheckbox"][aria-checked="false"]::before {
+  content: "";
+  width: 14px;
+}
+
 body.scene-entering #scene-tools {
   visibility: hidden;
 }
@@ -625,6 +667,10 @@ body.scene-entering .inspect-lens {
   align-items: baseline;
 }
 
+.inspect-lens .inspect-row[hidden] {
+  display: none;
+}
+
 .inspect-lens .inspect-title {
   font-weight: bold;
 }
@@ -662,6 +708,12 @@ body.scene-entering .inspect-lens {
     0 0 0 4px rgba(0, 0, 0, 0.7);
 }
 
+.marker-pin.marker-selected {
+  box-shadow:
+    0 0 0 2px #fff,
+    0 0 0 5px var(--marker-color, #333);
+}
+
 /* The dock stacks windows under the toolbar on the left above the time bar. */
 #marker-dock {
   position: absolute;
@@ -671,16 +723,36 @@ body.scene-entering .inspect-lens {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  width: 264px;
   max-height: calc(100% - 84px - var(--marker-dock-bottom, 8px));
   overflow: auto;
+}
+
+/* The dock outlines as a drop zone only while a card drags, even when empty. */
+#marker-dock.marker-dock-active {
+  min-height: 80px;
+  border-radius: 4px;
+  outline: 2px dashed var(--pick-outline);
+  outline-offset: 4px;
+  background: rgba(255, 255, 255, 0.6);
 }
 
 #marker-dock[hidden] {
   display: none;
 }
 
+/* The insertion line previews the dock slot a dragged card would take. */
+.marker-drop-line {
+  flex: none;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--pick-outline);
+}
+
 /* Marker windows float over the free map area with move, resize and collapse. */
 .marker-window {
+  --marker-scale: 1;
+  --marker-color: #333;
   z-index: 3;
   width: 264px;
   min-width: 200px;
@@ -690,18 +762,32 @@ body.scene-entering .inspect-lens {
   overflow: auto;
   border-radius: 4px;
   font: 12px var(--font-body);
+  font-size: calc(12px * var(--marker-scale));
   background: var(--panel-background);
   box-shadow: var(--panel-outline);
   resize: both;
+  transition:
+    width 150ms ease-out,
+    height 150ms ease-out,
+    left 150ms ease-out,
+    top 150ms ease-out;
 }
 
 .marker-window:not(.marker-docked) {
   position: fixed;
 }
 
+/* Docked cards share the fixed width with a height that fits their content. */
 .marker-window.marker-docked {
   position: static;
-  resize: both;
+  flex: none;
+  width: 264px;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  height: auto;
+  overflow: visible;
+  resize: none;
 }
 
 .marker-window[hidden] {
@@ -713,6 +799,41 @@ body.scene-entering .inspect-lens {
     var(--panel-outline),
     0 0 0 2px #fff,
     0 0 0 4px rgba(0, 0, 0, 0.7);
+}
+
+.marker-window.marker-selected {
+  box-shadow:
+    var(--panel-outline),
+    0 0 0 2px #fff,
+    0 0 0 5px var(--marker-color);
+}
+
+.marker-window.marker-pulse {
+  animation: marker-pulse 0.35s ease-out;
+}
+
+@keyframes marker-pulse {
+  0% {
+    transform: scale(1);
+  }
+
+  30% {
+    transform: scale(1.03);
+  }
+
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marker-window {
+    transition: none;
+  }
+
+  .marker-window.marker-pulse {
+    animation: none;
+  }
 }
 
 body.scene-entering .marker-window,
@@ -746,7 +867,7 @@ body.scene-entering #marker-dock {
   border-radius: 3px;
   background: transparent;
   color: #fff;
-  font-size: 11px;
+  font-size: calc(11px * var(--marker-scale));
   cursor: pointer;
 }
 
@@ -754,6 +875,7 @@ body.scene-entering #marker-dock {
   flex: 1;
   min-width: 0;
   font: 12px var(--font-body);
+  font-size: calc(12px * var(--marker-scale));
 }
 
 .marker-window .marker-body {
@@ -775,6 +897,10 @@ body.scene-entering #marker-dock {
   align-items: baseline;
 }
 
+.marker-window .marker-row[hidden] {
+  display: none;
+}
+
 .marker-window .marker-field {
   font-weight: bold;
 }
@@ -782,7 +908,7 @@ body.scene-entering #marker-dock {
 .marker-window .marker-note {
   margin-left: auto;
   color: #666;
-  font-size: 11px;
+  font-size: calc(11px * var(--marker-scale));
 }
 
 .marker-window .marker-empty {

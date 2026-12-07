@@ -1,4 +1,4 @@
-/** The Inspect lens, which reads every switched-on layer at the cursor without taking it. */
+/** The Inspect lens, which reads every listed layer at the cursor without taking it. */
 import type { Map as MapLibreMap } from "maplibre-gl";
 
 import type { SceneTools } from "./scene-tools";
@@ -6,7 +6,7 @@ import type { LayerReading, LayerView, ReadoutOptions } from "./types";
 
 /** A view that lists one reading per half, like the blend, instead of a single one. */
 export interface LensRows {
-  readouts(lng: number, lat: number): LayerReading[];
+  readouts(lng: number, lat: number, options?: ReadoutOptions): LayerReading[];
 }
 
 /** One copied row, since a view reuses its own reading on the next read. */
@@ -33,7 +33,7 @@ export function copyReadoutRows(
 
   for (const view of views as LensView[]) {
     if (typeof view.readouts === "function") {
-      const halves = view.readouts(lng, lat);
+      const halves = view.readouts(lng, lat, options);
       for (const half of halves) count = pushReading(records, count, half);
     } else if (typeof view.readout === "function") {
       const reading = view.readout(lng, lat, options);
@@ -62,7 +62,7 @@ function pushReading(records: CopiedReading[], count: number, reading: LayerRead
 export interface InspectLensOptions {
   map: MapLibreMap;
   tools: SceneTools;
-  /** The switched-on views in card order; the lens asks each and skips the ones with nothing. */
+  /** The views in card order; the lens asks each and skips the ones with nothing. */
   views: () => readonly LayerView[];
   /** The scrubber's step label beside the coordinates, or null for a static scene. */
   stepLabel: () => string | null;
@@ -83,6 +83,7 @@ const LENS_OFFSET_PX = 16;
 const COORDINATE_DECIMALS = 4;
 // One delayed re-read covers a mask or paint that arrives just after the pointer stops.
 const EMPTY_RECHECK_MS = 200;
+const LOADING_TEXT = "Loading";
 
 const OUTSIDE_TEXT = "Outside the area";
 
@@ -128,17 +129,24 @@ export function mountInspectLens(
   let recheckTimer: ReturnType<typeof setTimeout> | null = null;
   // One options object shared by every view, since terrain deduplicates the callback itself.
   const readoutOptions: ReadoutOptions = { onReady: onViewReady };
+  // The same object with hidden reads on, reused so pointer moves never allocate.
+  const hiddenOptions: ReadoutOptions = { onReady: onViewReady, showHidden: true };
   // One screen point reused by every unproject call.
   const screenPoint: [number, number] = [0, 0];
   // Reusable row records grow once and are overwritten by every read.
   const rowRecords: CopiedReading[] = [];
   let rowCount = 0;
+  // Views that read nothing in a frame, reused so the frame itself never allocates.
+  const silentViews: LayerView[] = [];
 
   const stopTool = tools.subscribe((tool) => {
     if (isDestroyed) return;
 
     if (tool === "inspect") refresh();
     else hide();
+  });
+  const stopOptions = tools.subscribeOptions(() => {
+    if (!isDestroyed) refresh();
   });
   doc.addEventListener("mousemove", onDocumentMove);
   map.on("movestart", onMoveStart);
@@ -159,6 +167,7 @@ export function mountInspectLens(
 
     isDestroyed = true;
     stopTool();
+    stopOptions();
     doc.removeEventListener("mousemove", onDocumentMove);
     map.off("movestart", onMoveStart);
     map.off("moveend", onMoveEnd);
@@ -225,14 +234,20 @@ export function mountInspectLens(
     read();
   }
 
-  // One unproject feeds every view, and rows are copied because views reuse their readings.
+  // Shared records let silent views list as loading while hidden layers decode.
   function read() {
     const rect = map.getContainer().getBoundingClientRect();
     screenPoint[0] = pointer.x - rect.left;
     screenPoint[1] = pointer.y - rect.top;
     const projected = map.unproject(screenPoint);
     const listed = views();
-    rowCount = copyReadoutRows(listed, projected.lng, projected.lat, readoutOptions, rowRecords);
+    const showAll = tools.showAllLayers;
+
+    if (!showAll) {
+      rowCount = copyReadoutRows(listed, projected.lng, projected.lat, readoutOptions, rowRecords);
+    } else {
+      rowCount = readAllInto(listed, projected.lng, projected.lat);
+    }
 
     coordsBox.textContent = `${formatCoordinate(projected.lat)}, ${formatCoordinate(projected.lng)}`;
     const label = stepLabel();
@@ -290,6 +305,71 @@ export function mountInspectLens(
     rowsBox.hidden = rowCount === 0;
     emptyBox.hidden = rowCount > 0;
     element.hidden = false;
+  }
+
+  // Views without on-demand support still list as loading once another view reads.
+  function readAllInto(listed: readonly LayerView[], lng: number, lat: number): number {
+    let count = 0;
+    silentViews.length = 0;
+
+    for (const view of listed as (LayerView & Partial<LensRows>)[]) {
+      const before = count;
+      if (typeof view.readouts === "function") {
+        for (const half of view.readouts(lng, lat, hiddenOptions)) {
+          count = pushRecord(count, half);
+        }
+      } else if (typeof view.readout === "function") {
+        const reading = view.readout(lng, lat, hiddenOptions);
+        if (reading) count = pushRecord(count, reading);
+      } else {
+        continue;
+      }
+
+      if (count === before) silentViews.push(view);
+    }
+
+    if (count > 0) {
+      for (const view of silentViews) {
+        if (
+          typeof view.readout !== "function"
+          && typeof (view as Partial<LensRows>).readouts !== "function"
+        ) {
+          continue;
+        }
+        count = pushLoading(count, view.parts[0]?.label ?? "Layer");
+      }
+    }
+
+    return count;
+  }
+
+  // Loading rows reuse the shared records too, so even the fallback never allocates.
+  function pushLoading(count: number, title: string): number {
+    let record = rowRecords[count];
+    if (record === undefined) {
+      record = { title: "", text: "", unit: "", sourceNote: null };
+      rowRecords.push(record);
+    }
+    record.title = title;
+    record.text = LOADING_TEXT;
+    record.unit = "";
+    record.sourceNote = null;
+
+    return count + 1;
+  }
+
+  function pushRecord(count: number, reading: LayerReading): number {
+    let record = rowRecords[count];
+    if (record === undefined) {
+      record = { title: "", text: "", unit: "", sourceNote: null };
+      rowRecords.push(record);
+    }
+    record.title = reading.title;
+    record.text = reading.text;
+    record.unit = reading.unit;
+    record.sourceNote = reading.sourceNote;
+
+    return count + 1;
   }
 
   function place() {

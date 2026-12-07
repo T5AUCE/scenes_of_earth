@@ -22,7 +22,14 @@ import { crossSampleTable, type SampleTable, sampleTable } from "../render/merca
 import { RAIN_TEMPERATURE_GRID } from "../render/palettes";
 import type { StepReader } from "../step-reader";
 import { formatTime, latestOnly, stepAt } from "../timeline";
-import type { LayerContext, LayerDoc, LayerReading, LayerView, TimeDoc } from "../types";
+import type {
+  LayerContext,
+  LayerDoc,
+  LayerReading,
+  LayerView,
+  ReadoutOptions,
+  TimeDoc,
+} from "../types";
 import { displayStops } from "../units";
 import { BLEND, type Draw, differingPeriodNote, missingStepNote } from "./allocate";
 import { ImageCrossfade } from "./crossfade";
@@ -52,11 +59,13 @@ export interface BlendContext extends Pick<
 export interface BlendView extends LayerView {
   show(draw: Draw | null): void;
   restyle(): void;
+  /** The ids of the two input layers whose steps the halves read, when known. */
+  readonly inputIds?: readonly [string, string];
   /**
    * One reading per half that holds the pointer cell, for lenses that list every layer. It is
    * empty outside the area and while the data it needs is still loading.
    */
-  readouts?(lng: number, lat: number): LayerReading[];
+  readouts?(lng: number, lat: number, options?: ReadoutOptions): LayerReading[];
 }
 
 /** Paint rain as saturation and ink and temperature as warmth from the two layers' own steps. */
@@ -76,11 +85,15 @@ interface Half {
   reader: StepReader;
   values: ValueReader;
   notes: (step: number, cell: number) => string | null;
-  mask: () => ArrayLike<number> | null;
+  mask: (onReady?: () => void) => ArrayLike<number> | null;
+  maskPromise: Promise<ArrayLike<number> | null>;
+  /** The shared mask fetch state, so failed reads stop instead of waiting forever. */
+  maskState: "pending" | "loaded" | "failed";
 }
 
 class Blend implements BlendView {
   readonly parts;
+  readonly inputIds: readonly [string, string];
   readonly options = [
     {
       label: "Smooth",
@@ -118,6 +131,14 @@ class Blend implements BlendView {
   private readonly readoutRows: LayerReading[] = [];
   private readonly combined: LayerReading;
   private activePaint: AbortController | null = null;
+  /** Pairs decoded for hidden Inspect and marker reads, kept apart from painted pairs. */
+  private readonly silentPairs = new Map<string, [Float32Array | null, Float32Array | null]>();
+  private readonly silentWaiting = new Map<string, Set<() => void>>();
+  /** The hidden steps and key of the scrubber time, refreshed once per setTime. */
+  private silentSteps: [number, number] | null = null;
+  private silentKey: string | null = null;
+  private readonly silentLoading: [LayerReading, LayerReading];
+  private readonly silentMissing: [LayerReading, LayerReading];
 
   constructor([rain, temperature]: readonly [LayerDoc, LayerDoc], context: BlendContext) {
     this.context = context;
@@ -143,7 +164,7 @@ class Blend implements BlendView {
         throw new Error(`Layer "${layer.id}" needs stops and a time axis for the blend`);
       }
 
-      return {
+      const half: Half = {
         layer,
         time: layer.time,
         fitted: layer.style.stops,
@@ -151,15 +172,40 @@ class Blend implements BlendView {
         reader: fieldReader(layer, openPiece),
         values: new ValueReader(layer.title, layer.units, rangeDecimals(layer)),
         notes: createSourceNoteReader(layer, openPiece),
-        mask: lazyRead(() =>
-          openPiece(layer.data.href)
-            .then((opened) => readMask(opened, layer))
-            .catch(() => null),
-        ),
+        mask: () => null,
+        maskPromise: Promise.resolve(null),
+        maskState: "pending",
       };
+      half.maskPromise = openPiece(layer.data.href)
+        .then((opened) => readMask(opened, layer))
+        .then(
+          (mask) => {
+            half.maskState = "loaded";
+            return mask;
+          },
+          () => {
+            half.maskState = "failed";
+            return null;
+          },
+        );
+      half.mask = lazyRead(() => half.maskPromise);
+      return half;
     };
     this.halves = [halfOf(rain), halfOf(temperature)];
+    this.inputIds = [rain.id, temperature.id];
     this.combined = { title: BLEND_TITLE, text: "", unit: "", sourceNote: null };
+    this.silentLoading = this.halves.map((half) => ({
+      title: half.layer.title,
+      text: "Loading",
+      unit: "",
+      sourceNote: null,
+    })) as [LayerReading, LayerReading];
+    this.silentMissing = this.halves.map((half) => ({
+      title: half.layer.title,
+      text: "No data",
+      unit: "",
+      sourceNote: null,
+    })) as [LayerReading, LayerReading];
 
     addImagePair(map, this.fadeIds, finer.grid.bbox, shift, slots.fill, {
       "raster-resampling": "linear",
@@ -175,6 +221,8 @@ class Blend implements BlendView {
 
   setTime(time: string) {
     this.shownTime = time;
+    this.silentSteps = this.stepsAt(time);
+    this.silentKey = this.keyAt(time);
     this.refresh();
   }
 
@@ -314,11 +362,19 @@ class Blend implements BlendView {
    * One reading per half that holds the pointer cell, reusing one reading per half like the
    * field views do. Halves outside the area or still loading report nothing.
    */
-  readouts(lng: number, lat: number): LayerReading[] {
+  readouts(lng: number, lat: number, options?: ReadoutOptions): LayerReading[] {
+    const showHidden = options?.showHidden === true;
+    if (!this.isShown) {
+      if (!showHidden) {
+        this.readoutRows.length = 0;
+        return this.readoutRows;
+      }
+      return this.silentReadouts(lng, lat, options?.onReady);
+    }
     const steps = this.displayedSteps;
     const key = this.displayedKey;
     this.readoutRows.length = 0;
-    if (!this.isShown || !steps || key === null) return this.readoutRows;
+    if (!steps || key === null) return this.readoutRows;
 
     const pair = this.paintedPairs.get(key);
     if (!pair) return this.readoutRows;
@@ -344,6 +400,115 @@ class Blend implements BlendView {
     }
 
     return this.readoutRows;
+  }
+
+  // Hidden reads decode without drawing, notifying only for the current time.
+  private silentReadouts(lng: number, lat: number, onReady?: () => void): LayerReading[] {
+    this.readoutRows.length = 0;
+    const time = this.shownTime;
+    if (time === null || !this.alive) return this.readoutRows;
+
+    const steps = this.silentSteps;
+    const key = this.silentKey;
+    if (!steps || key === null) return this.readoutRows;
+
+    const pair = this.silentPairs.get(key);
+    if (!pair) {
+      // Masks that already failed end their halves at once, with nothing left to wait for.
+      if (this.halves.every((half, index) => steps[index] < 0 || half.maskState === "failed")) {
+        for (let index = 0; index < this.halves.length; index++) {
+          if (steps[index] < 0) continue;
+          this.readoutRows.push(this.silentMissing[index]);
+        }
+        return this.readoutRows;
+      }
+
+      let waiting = this.silentWaiting.get(key);
+      if (!waiting) {
+        waiting = new Set();
+        this.silentWaiting.set(key, waiting);
+        void this.loadSilent(key, steps, time);
+      }
+      if (onReady) waiting.add(onReady);
+
+      for (let index = 0; index < this.halves.length; index++) {
+        if (steps[index] < 0) continue;
+        const half = this.halves[index];
+        // A rejected mask never loads, so that half ends there instead of waiting forever.
+        if (half.maskState === "failed") {
+          this.readoutRows.push(this.silentMissing[index]);
+          continue;
+        }
+        // Masks start beside the step reads, so one flush warms both together.
+        half.mask(onReady);
+        this.readoutRows.push(this.silentLoading[index]);
+      }
+      return this.readoutRows;
+    }
+
+    for (let index = 0; index < this.halves.length; index++) {
+      const half = this.halves[index];
+      const step = steps[index];
+      if (step < 0) continue;
+
+      if (half.maskState === "failed") {
+        this.readoutRows.push(this.silentMissing[index]);
+        continue;
+      }
+      const mask = half.mask(onReady);
+      const cell =
+        mask === null ? null : areaCell(half.layer.grid, this.context.shift, lng, lat, mask);
+      if (cell === null) continue;
+
+      const values = pair[index];
+      if (values === null) {
+        this.readoutRows.push(this.silentMissing[index]);
+        continue;
+      }
+
+      this.readoutRows.push(
+        half.values.read(values, cell, this.context.unitsOf(half.layer.id), half.notes(step, cell)),
+      );
+    }
+
+    return this.readoutRows;
+  }
+
+  private async loadSilent(key: string, steps: [number, number], time: string): Promise<void> {
+    const loaded = await Promise.all(
+      this.halves.map(async (half, index) => {
+        try {
+          const [values] = await Promise.all([
+            half.reader.read(steps[index], false),
+            half.maskPromise,
+          ]);
+          return values;
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    if (!this.alive) {
+      this.silentWaiting.delete(key);
+      return;
+    }
+
+    const pair = loaded as [Float32Array | null, Float32Array | null];
+    this.silentPairs.delete(key);
+    this.silentPairs.set(key, pair);
+
+    for (const kept of this.silentPairs.keys()) {
+      if (this.silentPairs.size <= MAX_PAINTED_PAIRS) break;
+      if (kept !== this.keyAt(this.shownTime ?? "")) this.silentPairs.delete(kept);
+    }
+
+    // Stale completions drop waiting entries, so revisits start a new load.
+    const waiting = this.silentWaiting.get(key);
+    this.silentWaiting.delete(key);
+    if (time !== this.shownTime || !waiting) return;
+
+    for (const notify of waiting) notify();
   }
 
   /**
@@ -378,6 +543,8 @@ class Blend implements BlendView {
     this.displayedSteps = null;
     this.displayedKey = null;
     this.paintedPairs.clear();
+    this.silentPairs.clear();
+    this.silentWaiting.clear();
     this.readoutRows.length = 0;
     this.activePaint?.abort();
     this.activePaint = null;

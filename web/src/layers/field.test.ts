@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 
-import type { LayerContext, LayerDoc } from "../types.ts";
+import type { LayerContext, LayerDoc, ReadoutOptions } from "../types.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -34,7 +34,11 @@ function mockModule(specifier: string) {
         export const yieldToBrowser = async () => {};
         export const readArray = async () => globalThis.sourceCodes ?? null;
         export const readSteps = async () => [];
-        export const readMask = async () => globalThis.fieldMask;
+        export const readMask = async () => {
+          globalThis.maskCalls = (globalThis.maskCalls ?? 0) + 1;
+          if (globalThis.fieldMaskError) throw globalThis.fieldMaskError;
+          return globalThis.fieldMask;
+        };
       `;
     case "../step-reader":
       return `
@@ -837,6 +841,83 @@ test("an aborted entry settles at once without warming", async () => {
   assert.equal((globalThis as { warmedIds: unknown[] }).warmedIds.length, 0);
 });
 
+test("entry warms the shared mask so the readout needs no second fetch", async () => {
+  const { view, flush } = mountIsolineField(READOUT_STEPS);
+  view.show("isolines");
+  view.setTime(TIMES[0]);
+  await flush();
+
+  const warming = view.prepareEntry!(TIMES[0]);
+  await flush();
+  await warming;
+
+  assert.equal(view.readout!(0.5, 1.5)?.text, "1");
+  assert.equal((globalThis as { maskCalls: unknown }).maskCalls, 1);
+
+  // A delayed replacement paint keeps the previous value without another mask request.
+  view.setTime(TIMES[1]);
+
+  assert.equal(view.readout!(0.5, 1.5)?.text, "1");
+  assert.equal((globalThis as { maskCalls: unknown }).maskCalls, 1);
+
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5)?.text, "10");
+  assert.equal((globalThis as { maskCalls: unknown }).maskCalls, 1);
+});
+
+test("a hidden readout decodes on demand while Show all layers asks", async () => {
+  const { view, flush } = mountIsolineField(READOUT_STEPS);
+  view.show("isolines");
+  view.setTime(TIMES[0]);
+  await flush();
+  view.show(null);
+
+  assert.equal(view.readout!(0.5, 1.5), null);
+
+  let calls = 0;
+  const hiddenOptions: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+  assert.deepEqual(view.readout!(0.5, 1.5, hiddenOptions), {
+    title: "Rainfall",
+    text: "Loading",
+    unit: "",
+    sourceNote: null,
+  });
+
+  await flush();
+
+  assert.ok(calls >= 1);
+  assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "1");
+  assert.equal(view.readout!(0.5, 1.5), null);
+});
+
+test("a hidden readout ignores a stale step and reports a failed one", async () => {
+  const { view, flush } = mountIsolineField(READOUT_STEPS);
+  view.show("isolines");
+  view.setTime(TIMES[0]);
+  await flush();
+  view.show(null);
+
+  const hiddenOptions: ReadoutOptions = { showHidden: true };
+  view.readout!(0.5, 1.5, hiddenOptions);
+  view.setTime(TIMES[1]);
+  await flush();
+
+  // The late first step stays cached but silent, while the current step still loads.
+  assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "Loading");
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "10");
+
+  failedSteps.add(2);
+  view.setTime(TIMES[2]);
+  view.readout!(0.5, 1.5, hiddenOptions);
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "No data");
+});
+
 async function prepareStep(
   view: ReturnType<typeof createSeriesView>,
   flush: () => Promise<void>,
@@ -1163,7 +1244,88 @@ function useReducedMotion(matches: boolean) {
   }
 }
 
-function mountWithEncodings(steps: number[][], encodings: string[], end = "2026-11-01") {
+const MANY_TIMES = ["2026-05-01", "2026-06-01", "2026-07-01", "2026-08-01", "2026-09-01"];
+const MANY_STEPS = [
+  [1, 1, 1, 1],
+  [2, 2, 2, 2],
+  [3, 3, 3, 3],
+  [4, 4, 4, 4],
+  [5, 5, 5, 5],
+];
+
+test("silent loads evict past steps so a revisit loads anew", async () => {
+  const { view, flush } = mountWithEncodings(
+    MANY_STEPS,
+    ["ramp", "isolines"],
+    "2026-10-01",
+    MANY_TIMES,
+  );
+  view.show("isolines");
+  view.setTime(MANY_TIMES[0]);
+  await flush();
+  view.show(null);
+
+  const hiddenOptions: ReadoutOptions = { showHidden: true };
+  for (const time of MANY_TIMES) {
+    view.setTime(time);
+    view.readout!(0.5, 1.5, hiddenOptions);
+    await flush();
+  }
+
+  assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "5");
+
+  // The first step fell out of the bounded cache, so revisiting loads it anew.
+  view.setTime(MANY_TIMES[0]);
+
+  let calls = 0;
+  const counting: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+  assert.equal(view.readout!(0.5, 1.5, counting)?.text, "Loading");
+
+  await flush();
+
+  assert.equal(calls, 1);
+  assert.equal(view.readout!(0.5, 1.5, counting)?.text, "1");
+});
+
+test("a rejected mask ends hidden and drawn reads without further callbacks", async () => {
+  Object.assign(globalThis, { fieldMaskError: new Error("mask unreadable") });
+
+  try {
+    const { view, flush } = mountIsolineField(READOUT_STEPS);
+    view.show("isolines");
+    view.setTime(TIMES[0]);
+    await flush();
+
+    let drawnCalls = 0;
+    assert.equal(view.readout!(0.5, 1.5, { onReady: () => drawnCalls++ }), null);
+
+    await flush();
+
+    assert.equal(drawnCalls, 0);
+
+    view.show(null);
+
+    let calls = 0;
+    const hiddenOptions: ReadoutOptions = { showHidden: true, onReady: () => calls++ };
+
+    assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "No data");
+
+    await flush();
+
+    assert.equal(calls, 0);
+    assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "No data");
+  } finally {
+    Reflect.deleteProperty(globalThis, "fieldMaskError");
+  }
+});
+
+function mountWithEncodings(
+  steps: number[][],
+  encodings: string[],
+  end = "2026-11-01",
+  times: string[] = TIMES,
+) {
   const reports: unknown[] = [];
   failedSteps.clear();
   pendingReads.length = 0;
@@ -1172,6 +1334,7 @@ function mountWithEncodings(steps: number[][], encodings: string[], end = "2026-
   Object.assign(globalThis, {
     failedSteps,
     pendingReads,
+    maskCalls: 0,
     stepValues: steps.map((values) => Float32Array.from(values)),
     fieldMask: Uint8Array.of(1, 1, 1, 1),
     hatchCalls: [],
@@ -1204,7 +1367,7 @@ function mountWithEncodings(steps: number[][], encodings: string[], end = "2026-
     units: "mm",
     grid: { bbox: [0, 0, 2, 2], nx: 2, ny: 2, res: 1 },
     style: { palette: "ink-blue", stops: [0, 10], encodings },
-    time: { step: "P1M", values: TIMES, end, method: null, chunks: [] },
+    time: { step: "P1M", values: times, end, method: null, chunks: [] },
     data: { href: "piece" },
     arrays: {},
   } as unknown as LayerDoc;

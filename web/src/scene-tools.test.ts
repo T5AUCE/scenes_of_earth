@@ -7,7 +7,7 @@ import { mountSceneTools } from "./scene-tools.ts";
 
 test("the toolbar starts on Pointer with plain labels and key hints", async (context) => {
   const setup = toolbarSetup(context);
-  const buttons = [...setup.bar.querySelectorAll("button")];
+  const buttons = toolButtons(setup);
 
   assert.deepEqual(
     buttons.map((button) => button.textContent),
@@ -20,11 +20,14 @@ test("the toolbar starts on Pointer with plain labels and key hints", async (con
   assert.deepEqual(pressedOf(setup), [true, false, false]);
   assert.equal(setup.tools.tool, "pointer");
   assert.equal(setup.bar.getAttribute("role"), "radiogroup");
+  assert.equal(optionsButton(setup).textContent, "Options ▾");
+  assert.equal(showAllItem(setup).getAttribute("role"), "menuitemcheckbox");
+  assert.equal(setup.tools.showAllLayers, false);
 });
 
 test("clicking a button switches the tool and the map cursor", async (context) => {
   const setup = toolbarSetup(context);
-  const buttons = [...setup.bar.querySelectorAll("button")];
+  const buttons = toolButtons(setup);
 
   buttons[2].dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
 
@@ -235,10 +238,24 @@ function toolbarSetup(context: { after(hook: () => void | Promise<void>): void }
   return { window, bar, tools };
 }
 
-function pressedOf(setup: { bar: HTMLElement }) {
-  return [...setup.bar.querySelectorAll("button")].map(
-    (button) => button.getAttribute("aria-pressed") === "true",
+function toolButtons(setup: { bar: HTMLElement }) {
+  return [...setup.bar.querySelectorAll("button")].filter((button) =>
+    button.hasAttribute("aria-pressed"),
   );
+}
+
+function optionsButton(setup: { bar: HTMLElement }) {
+  return [...setup.bar.querySelectorAll("button")].find(
+    (button) => button.getAttribute("aria-haspopup") === "menu",
+  )!;
+}
+
+function showAllItem(setup: { bar: HTMLElement }) {
+  return setup.bar.querySelector('[role="menuitemcheckbox"]') as HTMLButtonElement;
+}
+
+function pressedOf(setup: { bar: HTMLElement }) {
+  return toolButtons(setup).map((button) => button.getAttribute("aria-pressed") === "true");
 }
 
 function pressKey(
@@ -298,4 +315,139 @@ test("the Marker hint names the limit at the cap and restores after", async (con
   setup.tools.destroy();
 
   assert.doesNotThrow(() => setup.tools.setMarkerFull(true));
+});
+
+test("the Options menu toggles Show all layers with a checkbox role", async (context) => {
+  const setup = toolbarSetup(context);
+  const button = optionsButton(setup);
+  const item = showAllItem(setup);
+  const seen: boolean[] = [];
+  const stop = setup.tools.subscribeOptions((showAll) => seen.push(showAll));
+  const menu = setup.bar.querySelector(".scene-options-menu") as HTMLElement;
+
+  assert.equal(menu.hidden, true);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.equal(item.getAttribute("aria-checked"), "false");
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+
+  item.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(setup.tools.showAllLayers, true);
+  assert.equal(item.getAttribute("aria-checked"), "true");
+  assert.deepEqual(seen, [true]);
+
+  setup.tools.setShowAllLayers(false);
+
+  assert.equal(setup.tools.showAllLayers, false);
+  assert.equal(item.getAttribute("aria-checked"), "false");
+  assert.deepEqual(seen, [true, false]);
+
+  stop();
+  item.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.deepEqual(seen, [true, false]);
+  assert.equal(setup.tools.showAllLayers, true);
+});
+
+test("the Options menu closes on Escape, outside click and hover delay", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const setup = toolbarSetup(context);
+  const button = optionsButton(setup);
+  const item = showAllItem(setup);
+  const menu = setup.bar.querySelector(".scene-options-menu") as HTMLElement;
+  const wrap = setup.bar.querySelector(".scene-options") as HTMLElement;
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+
+  button.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+  assert.equal(menu.hidden, true);
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+
+  item.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+  assert.equal(menu.hidden, true);
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+
+  setup.window.document.body.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, true);
+
+  (setup.window.document.activeElement as HTMLElement | null)?.blur?.();
+  wrap.dispatchEvent(new setup.window.MouseEvent("mouseenter", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+
+  wrap.dispatchEvent(new setup.window.MouseEvent("mouseleave", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+
+  context.mock.timers.tick(250);
+
+  assert.equal(menu.hidden, true);
+});
+
+test("tool shortcuts wait while the Options menu has focus", async (context) => {
+  const setup = toolbarSetup(context);
+  const item = showAllItem(setup);
+
+  item.focus();
+  pressKey(setup, "m");
+
+  assert.equal(setup.tools.tool, "pointer");
+});
+
+test("a click after hover-opening focuses the menu instead of closing it", async (context) => {
+  const setup = toolbarSetup(context);
+  const button = optionsButton(setup);
+  const item = showAllItem(setup);
+  const menu = setup.bar.querySelector(".scene-options-menu") as HTMLElement;
+  const wrap = setup.bar.querySelector(".scene-options") as HTMLElement;
+
+  wrap.dispatchEvent(new setup.window.MouseEvent("mouseenter", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, false);
+  assert.equal(setup.window.document.activeElement, item);
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(menu.hidden, true);
+});
+
+test("mouseleave with a focused checkbox waits for focus to leave", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const setup = toolbarSetup(context);
+  const button = optionsButton(setup);
+  const item = showAllItem(setup);
+  const menu = setup.bar.querySelector(".scene-options-menu") as HTMLElement;
+  const wrap = setup.bar.querySelector(".scene-options") as HTMLElement;
+
+  button.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  item.focus();
+  wrap.dispatchEvent(new setup.window.MouseEvent("mouseleave", { bubbles: true }));
+  context.mock.timers.tick(250);
+
+  assert.equal(menu.hidden, false);
+
+  item.blur();
+  item.dispatchEvent(new setup.window.FocusEvent("focusout", { bubbles: true }));
+  context.mock.timers.tick(250);
+
+  assert.equal(menu.hidden, true);
 });

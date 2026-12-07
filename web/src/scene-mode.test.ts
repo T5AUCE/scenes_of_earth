@@ -3966,12 +3966,17 @@ test("the toolbar mounts on entry and resets on exit", async (context) => {
 
     assert.equal(bar.hidden, false);
     assert.deepEqual(
-      [...bar.querySelectorAll("button")].map((button) => button.textContent),
+      [...bar.querySelectorAll("button")]
+        .filter((button) => button.hasAttribute("aria-pressed"))
+        .map((button) => button.textContent),
       ["Pointer", "Inspect", "Marker"],
     );
+    assert.equal(bar.querySelector('[aria-haspopup="menu"]')?.textContent, "Options ▾");
 
     const pressed = () =>
-      [...bar.querySelectorAll("button")].map((button) => button.getAttribute("aria-pressed"));
+      [...bar.querySelectorAll("button")]
+        .filter((button) => button.hasAttribute("aria-pressed"))
+        .map((button) => button.getAttribute("aria-pressed"));
     const pressM = () =>
       window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "m" }));
 
@@ -4190,6 +4195,266 @@ test("the lens skips terrain with both parts off and keeps it for one drawn part
     await settle();
 
     assert.equal(samplerRequests.length, 2);
+  } finally {
+    if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
+    else stubDocument.getElementById = previousGetter;
+    stubDocument.body = previousBody;
+  }
+});
+
+test("Show all layers reads hidden views in the lens", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const previousFrame = (globalThis as Record<string, unknown>).requestAnimationFrame;
+  const frames: (() => void)[] = [];
+  (globalThis as Record<string, unknown>).requestAnimationFrame = (callback: () => void) => {
+    frames.push(callback);
+    return frames.length;
+  };
+  context.after(() => {
+    (globalThis as Record<string, unknown>).requestAnimationFrame = previousFrame;
+  });
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+  const canvas = window.document.createElement("canvas");
+  window.document.body.append(canvas);
+
+  const shownView = {
+    parts: [{ id: "rain", label: "Rainfall", layerIds: ["rain"] }],
+    options: [],
+    time: null,
+    setTime: () => {},
+    readout: () => ({ title: "Rainfall", text: "12", unit: "mm", sourceNote: null }),
+    legend: () => null,
+    destroy: () => {},
+  } as unknown as LayerView;
+  const hiddenView = {
+    parts: [{ id: "temp", label: "Temperature", layerIds: ["temp"] }],
+    options: [],
+    time: null,
+    setTime: () => {},
+    readout: () => ({ title: "Temperature", text: "21", unit: "°C", sourceNote: null }),
+    legend: () => null,
+    destroy: () => {},
+  } as unknown as LayerView;
+  const draws = new Map<string, Draw | Hidden>([["rain", "colour"]]);
+  const on = new Set<string>(["rain"]);
+
+  const harness = createHarness();
+  (harness as unknown as { mountViews: unknown }).mountViews = [shownView, hiddenView];
+  (harness as unknown as { mountStore: unknown }).mountStore = {
+    getSnapshot: () => ({
+      allocation: { owner: "rain", draws, as: new Map([["rain", "colour"]]) },
+      on,
+      display: {},
+      charts: {},
+    }),
+    subscribe: () => () => {},
+    dispatch: () => {},
+  };
+  harness.map.getCanvas = (() => canvas) as unknown as TestMap["getCanvas"];
+  harness.map.getContainer = (() => ({
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  })) as unknown as TestMap["getContainer"];
+  (
+    harness.map as unknown as {
+      unproject: (point: [number, number]) => { lng: number; lat: number };
+    }
+  ).unproject = ([x, y]) => ({ lng: x, lat: y });
+
+  const stubDocument = globalThis.document as unknown as Record<string, unknown>;
+  const previousGetter = stubDocument.getElementById;
+  const previousBody = stubDocument.body;
+  stubDocument.getElementById = (id: unknown) => (id === "scene-tools" ? bar : null);
+  stubDocument.body = window.document.body;
+
+  const flushFrames = () => {
+    for (const frame of frames.splice(0)) frame();
+  };
+  const rowTexts = () =>
+    [...window.document.body.querySelectorAll(".inspect-row")]
+      .filter((row) => !(row as HTMLElement).hidden)
+      .map((row) => [...row.querySelectorAll("span")].map((cell) => cell.textContent));
+
+  try {
+    harness.enter();
+
+    const inspect = [...bar.querySelectorAll("button")].find(
+      (button) => button.textContent === "Inspect",
+    )!;
+    inspect.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+
+    canvas.dispatchEvent(
+      new window.MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 200 }),
+    );
+    flushFrames();
+
+    assert.deepEqual(rowTexts(), [["Rainfall", "12 mm", ""]]);
+
+    const showAll = bar.querySelector('[role="menuitemcheckbox"]') as HTMLButtonElement;
+    showAll.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    canvas.dispatchEvent(
+      new window.MouseEvent("mousemove", { bubbles: true, clientX: 104, clientY: 204 }),
+    );
+    flushFrames();
+
+    assert.deepEqual(rowTexts(), [
+      ["Rainfall", "12 mm", ""],
+      ["Temperature", "21 °C", ""],
+    ]);
+
+    harness.mode.exit();
+    await settle();
+  } finally {
+    if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
+    else stubDocument.getElementById = previousGetter;
+    stubDocument.body = previousBody;
+  }
+});
+
+test("Show all layers prefers a drawing blend over its two inputs", async (context) => {
+  const window = new Window({ url: "http://localhost/" });
+  context.after(() => void window.happyDOM.abort());
+
+  const previousFrame = (globalThis as Record<string, unknown>).requestAnimationFrame;
+  const frames: (() => void)[] = [];
+  (globalThis as Record<string, unknown>).requestAnimationFrame = (callback: () => void) => {
+    frames.push(callback);
+    return frames.length;
+  };
+  context.after(() => {
+    (globalThis as Record<string, unknown>).requestAnimationFrame = previousFrame;
+  });
+
+  const bar = window.document.createElement("div");
+  bar.hidden = true;
+  window.document.body.append(bar);
+  const canvas = window.document.createElement("canvas");
+  window.document.body.append(canvas);
+
+  const fieldCalls: string[] = [];
+  const blendCalls: string[] = [];
+  const fieldViewOf = (id: string, label: string, title: string, text: string) =>
+    ({
+      parts: [{ id, label, layerIds: [id] }],
+      options: [],
+      time: null,
+      setTime: () => {},
+      readout: () => {
+        fieldCalls.push(id);
+        return { title, text, unit: id === "rain" ? "mm" : "°C", sourceNote: null };
+      },
+      legend: () => null,
+      destroy: () => {},
+    }) as unknown as LayerView;
+  const blendView = {
+    parts: [{ id: "blend", label: "Blend", layerIds: ["blend"] }],
+    inputIds: ["rain", "temperature"],
+    options: [],
+    time: null,
+    setTime: () => {},
+    readouts: () => {
+      blendCalls.push("blend");
+      return [
+        { title: "Rainfall", text: "12", unit: "mm", sourceNote: null },
+        { title: "Temperature", text: "21", unit: "°C", sourceNote: null },
+      ];
+    },
+    legend: () => null,
+    destroy: () => {},
+  } as unknown as LayerView;
+  const draws = new Map<string, Draw | Hidden>([
+    ["rain", "colour"],
+    ["temperature", "colour"],
+    ["blend", "colour"],
+  ]);
+  const on = new Set<string>(["rain", "temperature", "blend"]);
+
+  const harness = createHarness();
+  (harness as unknown as { mountViews: unknown }).mountViews = [
+    fieldViewOf("rain", "Rainfall", "Rainfall", "12"),
+    fieldViewOf("temperature", "Temperature", "Temperature", "21"),
+  ];
+  (harness as unknown as { mountBlend: unknown }).mountBlend = blendView;
+  (harness as unknown as { mountStore: unknown }).mountStore = {
+    getSnapshot: () => ({
+      allocation: { owner: "blend", draws, as: new Map() },
+      on,
+      display: {},
+      charts: {},
+    }),
+    subscribe: () => () => {},
+    dispatch: () => {},
+  };
+  harness.map.getCanvas = (() => canvas) as unknown as TestMap["getCanvas"];
+  harness.map.getContainer = (() => ({
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  })) as unknown as TestMap["getContainer"];
+  (
+    harness.map as unknown as {
+      unproject: (point: [number, number]) => { lng: number; lat: number };
+    }
+  ).unproject = ([x, y]) => ({ lng: x, lat: y });
+
+  const stubDocument = globalThis.document as unknown as Record<string, unknown>;
+  const previousGetter = stubDocument.getElementById;
+  const previousBody = stubDocument.body;
+  stubDocument.getElementById = (id: unknown) => (id === "scene-tools" ? bar : null);
+  stubDocument.body = window.document.body;
+
+  const flushFrames = () => {
+    for (const frame of frames.splice(0)) frame();
+  };
+  const rowTexts = () =>
+    [...window.document.body.querySelectorAll(".inspect-row")]
+      .filter((row) => !(row as HTMLElement).hidden)
+      .map((row) => [...row.querySelectorAll("span")].map((cell) => cell.textContent));
+
+  try {
+    harness.enter();
+
+    const inspect = [...bar.querySelectorAll("button")].find(
+      (button) => button.textContent === "Inspect",
+    )!;
+    inspect.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+
+    const showAll = bar.querySelector('[role="menuitemcheckbox"]') as HTMLButtonElement;
+    showAll.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+
+    // The blend draws, so its two rows replace its inputs without duplicating them.
+    canvas.dispatchEvent(
+      new window.MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 200 }),
+    );
+    flushFrames();
+
+    assert.deepEqual(rowTexts(), [
+      ["Rainfall", "12 mm", ""],
+      ["Temperature", "21 °C", ""],
+    ]);
+    assert.equal(fieldCalls.length, 0);
+    assert.ok(blendCalls.length > 0);
+
+    // A hidden blend reads nothing, so its inputs read instead.
+    draws.delete("blend");
+    fieldCalls.length = 0;
+    blendCalls.length = 0;
+    canvas.dispatchEvent(
+      new window.MouseEvent("mousemove", { bubbles: true, clientX: 104, clientY: 204 }),
+    );
+    flushFrames();
+
+    assert.deepEqual(rowTexts(), [
+      ["Rainfall", "12 mm", ""],
+      ["Temperature", "21 °C", ""],
+    ]);
+    assert.equal(blendCalls.length, 0);
+    assert.ok(fieldCalls.length > 0);
+
+    harness.mode.exit();
+    await settle();
   } finally {
     if (previousGetter === undefined) Reflect.deleteProperty(stubDocument, "getElementById");
     else stubDocument.getElementById = previousGetter;

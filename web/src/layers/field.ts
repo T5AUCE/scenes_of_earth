@@ -93,8 +93,18 @@ class FieldView implements LayerView {
   private readonly marks: ReturnType<typeof createFieldMarksLayer> | null;
   private readonly stopKeepingMarks: (() => void) | null;
   private readonly isolines: IsolineOverlay | null;
+  /** One mask promise shared by rendering and readout, so hover never fetches twice. */
+  private readonly maskPromise: Promise<ArrayLike<number> | null>;
+  /** The shared mask fetch state, so failed reads stop instead of waiting forever. */
+  private maskState: "pending" | "loaded" | "failed" = "pending";
   private readonly mask: Promise<ArrayLike<number> | null> | null;
   private readonly areaMask: (onReady?: () => void) => ArrayLike<number> | null;
+  /** Values decoded for hidden Inspect and marker reads, kept apart from painted steps. */
+  private readonly silentValues = new Map<number, Float32Array>();
+  private readonly silentWaiting = new Map<number, Set<() => void>>();
+  private readonly silentFailed = new Set<number>();
+  private readonly silentLoading: LayerReading;
+  private readonly silentMissing: LayerReading;
   private readonly readStep;
   private readonly drawLatestStep;
   private readonly dotsZoomWatch;
@@ -182,15 +192,24 @@ class FieldView implements LayerView {
     this.stopKeepingMarks = this.marks
       ? keepThroughContextLoss(map, this.marks.layer, slots.marks)
       : null;
+    // One mask fetch serves rendering and readout, so hover never fetches twice.
+    this.maskPromise = openPiece(layer.data.href)
+      .then((opened) => readMask(opened, layer))
+      .then(
+        (mask) => {
+          this.maskState = "loaded";
+          return mask;
+        },
+        () => {
+          this.maskState = "failed";
+          return null;
+        },
+      );
     // A failed static mask read drops the hatch without preventing dots from drawing.
-    this.mask = this.marks
-      ? openPiece(layer.data.href)
-          .then((opened) => readMask(opened, layer))
-          .catch(() => null)
-      : null;
-    this.areaMask = lazyRead(
-      () => this.mask ?? openPiece(layer.data.href).then((opened) => readMask(opened, layer)),
-    );
+    this.mask = this.marks ? this.maskPromise : null;
+    this.areaMask = lazyRead(() => this.maskPromise);
+    this.silentLoading = { title: layer.title, text: "Loading", unit: "", sourceNote: null };
+    this.silentMissing = { title: layer.title, text: "No data", unit: "", sourceNote: null };
     this.isolines =
       fallback === "isolines" ? createIsolineOverlay(context, inkPaint(this.ink)) : null;
     this.isolines?.setVisible(false);
@@ -674,10 +693,12 @@ class FieldView implements LayerView {
     const step = stepAt(this.time.values, this.time.end, time);
     if (step < 0 || !this.alive || !this.draw || signal?.aborted) return;
 
+    // The readout shares this mask promise, so entry warms it beside the step values.
+    this.areaMask();
     const draw = this.draw;
     const colors = this.colors;
     const stops = this.stops;
-    const values = await this.readStep.read(step, false);
+    const [values] = await Promise.all([this.readStep.read(step, false), this.maskPromise]);
 
     if (!this.alive || signal?.aborted || this.draw !== draw) return;
     if (this.colors !== colors || this.stops !== stops || step !== this.shownStep) return;
@@ -944,20 +965,105 @@ class FieldView implements LayerView {
   readout(lng: number, lat: number, options?: ReadoutOptions): LayerReading | null {
     const { layer, shift } = this.context;
     const onReady = options?.onReady;
+    const showHidden = options?.showHidden === true;
+    if (this.draw === null) {
+      if (!showHidden) return null;
+      return this.silentReadout(layer, shift, lng, lat, onReady);
+    }
     const values = this.paintedValues.get(this.displayedStep);
-    if (this.draw === null) return null;
     // A replacement paint still pending also leaves the readout on the old values.
     const isPaintPending =
       !values || (this.shownStep >= 0 && this.displayedStep !== this.shownStep);
     if (isPaintPending && onReady) this.paintWaiting.add(onReady);
     if (!values) return null;
 
-    const cell = areaCell(layer.grid, shift, lng, lat, this.areaMask(onReady));
+    const mask = this.areaMask(this.maskState === "failed" ? undefined : onReady);
+    const cell = areaCell(layer.grid, shift, lng, lat, mask);
     if (cell === null) return null;
 
     const note = this.sourceNote(this.displayedStep, cell, onReady);
 
     return this.valueReader.read(values, cell, this.units, note);
+  }
+
+  // Hidden reads decode without drawing, notifying only for the current step.
+  private silentReadout(
+    layer: LayerContext["layer"],
+    shift: number,
+    lng: number,
+    lat: number,
+    onReady?: () => void,
+  ): LayerReading | null {
+    const step = this.shownStep;
+    if (step < 0 || !this.alive) return null;
+    // A rejected mask never loads, so hidden reads end there instead of waiting forever.
+    if (this.maskState === "failed") return this.silentMissing;
+
+    const mask = this.areaMask(onReady);
+    const cached = this.silentValues.get(step);
+    if (cached) {
+      if (!mask) return this.silentLoading;
+      const cell = areaCell(layer.grid, shift, lng, lat, mask);
+      if (cell === null) return null;
+      if (this.silentFailed.has(step)) return this.silentMissing;
+      const note = this.sourceNote(step, cell, onReady);
+      return this.valueReader.read(cached, cell, this.units, note);
+    }
+
+    if (this.silentFailed.has(step)) {
+      if (!mask) return this.silentLoading;
+      const cell = areaCell(layer.grid, shift, lng, lat, mask);
+      if (cell === null) return null;
+      return this.silentMissing;
+    }
+
+    let waiting = this.silentWaiting.get(step);
+    if (!waiting) {
+      waiting = new Set();
+      this.silentWaiting.set(step, waiting);
+      void this.loadSilent(step);
+    }
+    if (onReady) waiting.add(onReady);
+
+    return this.silentLoading;
+  }
+
+  private async loadSilent(step: number): Promise<void> {
+    try {
+      const [values] = await Promise.all([this.readStep.read(step, false), this.maskPromise]);
+
+      if (!this.alive) {
+        this.silentWaiting.delete(step);
+        return;
+      }
+
+      this.silentValues.delete(step);
+      this.silentValues.set(step, values);
+
+      for (const kept of this.silentValues.keys()) {
+        if (this.silentValues.size <= MAX_PAINTED_VALUES) break;
+        if (kept !== this.shownStep) this.silentValues.delete(kept);
+      }
+    } catch {
+      if (!this.alive) {
+        this.silentWaiting.delete(step);
+        return;
+      }
+
+      this.silentFailed.add(step);
+
+      for (const kept of this.silentFailed) {
+        if (this.silentFailed.size <= MAX_PAINTED_VALUES) break;
+        this.silentFailed.delete(kept);
+      }
+    }
+
+    // Stale completions drop waiting entries, so revisits start a new load.
+    const waiting = this.silentWaiting.get(step);
+    this.silentWaiting.delete(step);
+    if (step !== this.shownStep || !waiting) return;
+
+    for (const notify of waiting) notify();
   }
 
   legend() {
@@ -968,6 +1074,8 @@ class FieldView implements LayerView {
     this.alive = false;
     this.paintWaiting.clear();
     this.paintedValues.clear();
+    this.silentValues.clear();
+    this.silentWaiting.clear();
     this.activePaint?.abort();
     this.activePaint = null;
     this.dotsZoomWatch.setActive(false);

@@ -456,6 +456,11 @@ export interface ReadoutOptions {
    * that needs no waiting never calls it, and a view that is destroyed drops it.
    */
   onReady?: () => void;
+  /**
+   * Reads a switched-off layer at the scrubber position without drawing it. Inspect and marker
+   * cards set it while Show all layers is on, so hidden layers decode on demand instead.
+   */
+  showHidden?: boolean;
 }
 
 /** Own a drawn layer's controls and time axis along with its legend and teardown. */

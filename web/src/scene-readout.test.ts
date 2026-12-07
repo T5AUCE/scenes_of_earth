@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { Window } from "happy-dom";
@@ -332,6 +333,77 @@ test("destroy removes the lens and ends its reads", async (context) => {
   setup.flushFrames();
 
   assert.equal(setup.calls.length, 1);
+});
+
+test("a shrinking result hides its retained row from layout and recovers", async (context) => {
+  const setup = lensSetup(context, { readings: [] });
+  let temperature: LayerReading | null = {
+    title: "Temperature",
+    text: "21",
+    unit: "°C",
+    sourceNote: null,
+  };
+  setup.views.length = 0;
+  setup.views.push(
+    fieldView(() => ({ title: "Rainfall", text: "12", unit: "mm", sourceNote: null })),
+  );
+  setup.views.push(fieldView(() => temperature));
+  setup.tools.setTool("inspect");
+
+  setup.canvas.dispatchEvent(mouseMove(setup.window, 100, 200));
+  setup.flushFrames();
+
+  assert.deepEqual(rowTexts(setup), [
+    ["Rainfall", "12 mm", ""],
+    ["Temperature", "21 °C", ""],
+  ]);
+
+  temperature = null;
+  setup.canvas.dispatchEvent(mouseMove(setup.window, 104, 204));
+  setup.flushFrames();
+
+  assert.deepEqual(rowTexts(setup), [["Rainfall", "12 mm", ""]]);
+  const rows = [...setup.lens.element.querySelectorAll(".inspect-row")];
+  assert.equal(rows.length, 2);
+  assert.equal((rows[0] as HTMLElement).hidden, false);
+  assert.equal((rows[1] as HTMLElement).hidden, true);
+
+  // The flex rule would otherwise keep the hidden row visible, so the sheet names it.
+  const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+  assert.ok(sheet.includes(".inspect-lens .inspect-row[hidden]"));
+  assert.match(sheet, /\.inspect-lens \.inspect-row\[hidden\]\s*\{\s*display:\s*none/);
+
+  temperature = { title: "Temperature", text: "22", unit: "°C", sourceNote: null };
+  setup.canvas.dispatchEvent(mouseMove(setup.window, 108, 208));
+  setup.flushFrames();
+
+  assert.deepEqual(rowTexts(setup), [
+    ["Rainfall", "12 mm", ""],
+    ["Temperature", "22 °C", ""],
+  ]);
+});
+
+test("Show all layers lists a silent view as loading beside the shown one", async (context) => {
+  const setup = lensSetup(context, {
+    readings: [{ title: "Rainfall", text: "12", unit: "mm", sourceNote: null }],
+  });
+  setup.views.push(fieldView(() => null));
+  setup.views[1].parts[0].label = "Hidden";
+  setup.tools.setTool("inspect");
+
+  setup.canvas.dispatchEvent(mouseMove(setup.window, 100, 200));
+  setup.flushFrames();
+
+  assert.deepEqual(rowTexts(setup), [["Rainfall", "12 mm", ""]]);
+
+  setup.tools.setShowAllLayers(true);
+  setup.canvas.dispatchEvent(mouseMove(setup.window, 104, 204));
+  setup.flushFrames();
+
+  assert.deepEqual(rowTexts(setup), [
+    ["Rainfall", "12 mm", ""],
+    ["Hidden", "Loading", ""],
+  ]);
 });
 
 function lensSetup(
