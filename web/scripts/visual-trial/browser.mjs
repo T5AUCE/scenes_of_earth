@@ -744,11 +744,13 @@ async function trialLandcover(context, appUrl, spot, sceneId, options) {
   return records;
 }
 
-/** Waits for the entry flight and the UI slide-in to end, so hit tests see the resting layout. */
+/** Waits for the scene entry and the UI slide-in to end, so hit tests see the resting layout. */
 function waitForSceneUi(page) {
+  // The app keeps scene-flying after a landed entry, so the entering class marks the end instead.
   return page.waitForFunction(
     () =>
-      !document.body.classList.contains("scene-flying")
+      document.body.classList.contains("scene-mode")
+      && !document.body.classList.contains("scene-entering")
       && !document.body.classList.contains("scene-ui-sliding"),
     null,
     { timeout: VIEW_TIMEOUT_MS },

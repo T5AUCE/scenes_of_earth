@@ -612,14 +612,24 @@ body.scene-flying #panel {
   white-space: nowrap;
 }
 
-.scene-options-menu button[role="menuitemcheckbox"][aria-checked="true"]::before {
-  content: "✓";
-  width: 14px;
+.scene-options-menu button[role="menuitemcheckbox"]::before {
+  content: "";
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 1px solid #767676;
+  border-radius: 2px;
+  background: #fff;
+  color: #fff;
+  font-size: 11px;
+  line-height: 12px;
+  text-align: center;
 }
 
-.scene-options-menu button[role="menuitemcheckbox"][aria-checked="false"]::before {
-  content: "";
-  width: 14px;
+.scene-options-menu button[role="menuitemcheckbox"][aria-checked="true"]::before {
+  content: "✓";
+  border-color: var(--chart-ink);
+  background: var(--chart-ink);
 }
 
 body.scene-entering #scene-tools {
@@ -723,9 +733,11 @@ body.scene-entering .inspect-lens {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  box-sizing: border-box;
   width: 264px;
   max-height: calc(100% - 84px - var(--marker-dock-bottom, 8px));
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 /* The dock outlines as a drop zone only while a card drags, even when empty. */
@@ -741,12 +753,14 @@ body.scene-entering .inspect-lens {
   display: none;
 }
 
-/* The insertion line previews the dock slot a dragged card would take. */
-.marker-drop-line {
-  flex: none;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--pick-outline);
+/* A lifted docked card sits above floating windows, so it stays visible over the whole map. */
+#marker-dock.marker-dock-lifting {
+  z-index: 1000;
+}
+
+/* Cards slide aside to open the gap, and back when the pointer leaves the dock. */
+#marker-dock.marker-dock-sliding .marker-window.marker-docked {
+  transition: transform 150ms ease-out;
 }
 
 /* Marker windows float over the free map area with move, resize and collapse. */
@@ -775,6 +789,25 @@ body.scene-entering .inspect-lens {
 
 .marker-window:not(.marker-docked) {
   position: fixed;
+}
+
+/* A dragged card follows the pointer in place and never moves in the DOM. */
+.marker-window.marker-lifted {
+  transition: none;
+  cursor: grabbing;
+  user-select: none;
+  box-shadow:
+    var(--panel-outline),
+    0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+.marker-window.marker-docked.marker-lifted {
+  position: fixed;
+}
+
+/* A released card glides from where it was dropped into its slot. */
+.marker-window.marker-glide {
+  transition: transform 150ms ease-out;
 }
 
 /* Docked cards share the fixed width with a height that fits their content. */
@@ -814,20 +847,22 @@ body.scene-entering .inspect-lens {
 
 @keyframes marker-pulse {
   0% {
-    transform: scale(1);
+    scale: 1;
   }
 
   30% {
-    transform: scale(1.03);
+    scale: 1.03;
   }
 
   100% {
-    transform: scale(1);
+    scale: 1;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .marker-window {
+  .marker-window,
+  .marker-window.marker-glide,
+  #marker-dock.marker-dock-sliding .marker-window.marker-docked {
     transition: none;
   }
 

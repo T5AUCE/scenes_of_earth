@@ -9,6 +9,7 @@ import {
   type Marker,
   type SceneDisplay,
 } from "./display-state";
+import { prefersReducedMotion } from "./reduced-motion";
 import { copyReadoutRows, type CopiedReading, type LensRows } from "./scene-readout";
 import type { SceneStore } from "./scene-store";
 import type { SceneTools } from "./scene-tools";
@@ -88,8 +89,7 @@ const MIN_SCALE = 0.8; // narrow cards stay readable instead of shrinking furthe
 const MAX_SCALE = 1.6; // wide cards grow text instead of leaving empty space
 const DOCK_DROP_ZONE_PX = 340; // the left strip whose cards dock on drop
 const DOCK_EDGE_GRACE_MULTIPLE = 4; // how many gaps the dock hover extends past its edge
-const UNDOCK_OFFSET_X_PX = 20; // keeps the pointer inside a card undocked mid-drag
-const UNDOCK_OFFSET_Y_PX = 10; // keeps the title under the pointer while undocking
+const DRAG_START_PX = 4; // smaller moves stay a click, so selecting a card never lifts it
 const LOADING_TEXT = "Loading";
 
 /**
@@ -126,7 +126,6 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
   let lastDisplaySignature = "";
   let selected: WindowState | null = null;
   let pendingSelect: Marker | null = null;
-  let dropLine: HTMLElement | null = null;
   let dragActive = false;
 
   const showAll = () => tools.showAllLayers;
@@ -169,8 +168,6 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     map.off("click", onMapClick);
 
     selected = null;
-    dropLine?.remove();
-    dropLine = null;
 
     for (const win of windows) destroyRecord(win);
     windows.length = 0;
@@ -532,9 +529,7 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     win.element.style.height = "";
     updateScale(win);
 
-    const siblings = [...dockBox.children].filter(
-      (child) => child !== win.element && child !== dropLine,
-    );
+    const siblings = [...dockBox.children].filter((child) => child !== win.element);
     if (index === null || index >= siblings.length) dockBox.append(win.element);
     else {
       const before = siblings[index];
@@ -614,7 +609,7 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
   }
 
   function updateDocked() {
-    if (dragActive || (dropLine && dropLine.isConnected)) {
+    if (dragActive) {
       dockBox.hidden = false;
       return;
     }
@@ -660,14 +655,14 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
 
     const width = win.element.offsetWidth || FALLBACK_WIDTH_PX;
     const height = win.element.offsetHeight || FALLBACK_HEIGHT_PX;
-    const bounds = freeBounds(width, height);
-    win.left = Math.min(Math.max(bounds.minLeft, win.left), bounds.maxLeft);
-    win.top = Math.min(Math.max(bounds.minTop, win.top), bounds.maxTop);
+    const next = clampToBounds(freeBounds(width, height), win.left, win.top);
+    win.left = next.left;
+    win.top = next.top;
     win.element.style.left = `${win.left}px`;
     win.element.style.top = `${win.top}px`;
   }
 
-  function freeBounds(width: number, height: number) {
+  function freeBounds(width: number, height: number): FreeBounds {
     const view = doc.defaultView;
     const innerWidth = view?.innerWidth ?? 1024;
     const innerHeight = view?.innerHeight ?? 768;
@@ -706,27 +701,13 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     event.preventDefault();
     setSelected(win);
 
-    // An earlier drag left its handlers behind, so it ends before this one starts.
+    // An earlier drag or glide left its handlers behind, so both end before this drag measures.
     win.cancelDrag?.();
+    win.endGlide?.();
 
-    const originParent = win.element.parentNode;
-    const originNext = win.element.nextSibling;
-    const originIndex = dockedOrder().indexOf(win);
-    const startLeft = win.left;
-    const startTop = win.top;
-    const wasDocked = win.docked;
-    let anchorX = event.clientX;
-    let anchorY = event.clientY;
-    let baseLeft = win.left;
-    let baseTop = win.top;
-    let overDock = wasDocked && isOverDockArea(anchorX);
-    let dropIndex: number | null = null;
-    let isFinished = false;
+    const drag = beginDrag(win, event);
     const pointerId = event.pointerId;
-    if (!wasDocked) bringToFront(win);
-
-    // Snaps into and out of the dock transition, while the drag itself stays immediate.
-    win.element.style.transition = "none";
+    if (!drag.wasDocked) bringToFront(win);
     showDropZone();
 
     try {
@@ -736,52 +717,38 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     }
 
     const owner = win.element.ownerDocument;
-    const view = owner.defaultView;
+    const ownerView = owner.defaultView;
     const onMove = (move: PointerEvent) => {
-      if (isFinished || win.destroyed || isDestroyed) {
+      if (drag.isFinished || win.destroyed || isDestroyed) {
         cancelMove();
         return;
       }
-      const inside = isOverDockArea(move.clientX);
-      if (inside) {
-        overDock = true;
-        dropIndex = dropIndexAt(move.clientY, win);
-        showDropLine(dropIndex);
-        if (win.docked && dropIndex !== null) previewDockOrder(win, dropIndex);
-        return;
-      }
 
-      overDock = false;
-      dropIndex = null;
-      hideDropLine();
-      if (win.docked) {
-        dockAt(win, undefined);
-        // The card leaves from under the pointer, so the origin follows it out.
-        anchorX = move.clientX;
-        anchorY = move.clientY;
-        baseLeft = move.clientX - UNDOCK_OFFSET_X_PX;
-        baseTop = move.clientY - UNDOCK_OFFSET_Y_PX;
-        win.left = baseLeft;
-        win.top = baseTop;
-        win.element.style.left = `${win.left}px`;
-        win.element.style.top = `${win.top}px`;
-        clampRecord(win);
-        bringToFront(win);
-      } else {
-        win.left = baseLeft + move.clientX - anchorX;
-        win.top = baseTop + move.clientY - anchorY;
-        win.element.style.left = `${win.left}px`;
-        win.element.style.top = `${win.top}px`;
-        clampRecord(win);
-      }
+      drag.lastX = move.clientX;
+      drag.lastY = move.clientY;
+      const moved = Math.hypot(drag.lastX - drag.startX, drag.lastY - drag.startY);
+      if (!drag.isLifted && moved < DRAG_START_PX) return;
+
+      if (!drag.isLifted) liftCard(drag);
+      drag.frame ??= requestFrame(() => {
+        drag.frame = null;
+        placeCard(drag);
+        if (drag.isSliding) updateGap(drag);
+      });
     };
     const onUp = () => {
-      if (isFinished) return;
-      isFinished = true;
+      if (drag.isFinished) return;
+      drag.isFinished = true;
 
-      const landed = overDock ? (dropIndex ?? dockCount()) : null;
+      if (drag.isLifted) placeCard(drag);
+      const slot = drag.isLifted ? gapAt(drag) : null;
       tearDown();
-      if (landed !== null) dockAt(win, landed);
+      if (!drag.isLifted) return;
+
+      if (slot !== null) {
+        dockAt(win, slot);
+        glideFrom(win, { left: win.left, top: win.top });
+      } else if (drag.wasDocked) dockAt(win, undefined);
     };
     const onKey = (key: KeyboardEvent) => {
       if (key.key !== "Escape" && key.key !== "Esc") return;
@@ -791,38 +758,35 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
       cancelMove();
     };
     const onBlur = () => cancelMove();
+    const onScroll = () => {
+      drag.scrollShift = dockBox.scrollTop - drag.scrollStart;
+      if (drag.isSliding) updateGap(drag);
+    };
     const onLostCapture = () => {
-      if (!isFinished) cancelMove();
+      if (!drag.isFinished) cancelMove();
     };
     // A cancelled drag returns the card where it started, so Escape never strands it.
     const cancelMove = () => {
-      if (isFinished) return;
-      isFinished = true;
+      if (drag.isFinished) return;
+      drag.isFinished = true;
 
+      const from = { left: win.left, top: win.top };
       tearDown();
+      if (!drag.isLifted) return;
 
-      if (wasDocked && !win.docked) dockAt(win, originIndex < 0 ? null : originIndex);
-      else if (wasDocked) restoreOrigin();
-      else restoreFloating();
-    };
-    const restoreOrigin = () => {
-      try {
-        if (originParent) originParent.insertBefore(win.element, originNext);
-      } catch {
-        // The dock changed mid-drag, so the card keeps its current slot.
-      }
-    };
-    const restoreFloating = () => {
-      win.left = startLeft;
-      win.top = startTop;
-      win.element.style.left = `${win.left}px`;
-      win.element.style.top = `${win.top}px`;
+      if (!drag.wasDocked) {
+        win.left = drag.startLeft;
+        win.top = drag.startTop;
+        win.element.style.left = `${win.left}px`;
+        win.element.style.top = `${win.top}px`;
+      } else if (!win.destroyed) glideFrom(win, from);
     };
     const tearDown = () => {
       owner.removeEventListener("pointermove", onMove);
       owner.removeEventListener("pointerup", onUp);
       owner.removeEventListener("pointercancel", cancelMove);
       win.head.removeEventListener("lostpointercapture", onLostCapture);
+      dockBox.removeEventListener("scroll", onScroll);
       try {
         if (win.head.hasPointerCapture?.(pointerId)) {
           win.head.releasePointerCapture(pointerId);
@@ -831,10 +795,9 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
         // The capture already ended, so teardown only clears the drag state.
       }
       owner.removeEventListener("keydown", onKey, true);
-      view?.removeEventListener("blur", onBlur);
-      hideDropLine();
+      ownerView?.removeEventListener("blur", onBlur);
+      endLift(drag);
       if (win.cancelDrag === cancelMove) win.cancelDrag = null;
-      win.element.style.transition = "";
       hideDropZone();
     };
     win.cancelDrag = cancelMove;
@@ -842,23 +805,203 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     owner.addEventListener("pointerup", onUp);
     owner.addEventListener("pointercancel", cancelMove);
     win.head.addEventListener("lostpointercapture", onLostCapture);
+    dockBox.addEventListener("scroll", onScroll);
     owner.addEventListener("keydown", onKey, true);
-    view?.addEventListener("blur", onBlur);
+    ownerView?.addEventListener("blur", onBlur);
+  }
+
+  // Every layout read of the drag happens here once, so moves only write styles.
+  function beginDrag(win: WindowState, event: PointerEvent): DragState {
+    const rect = win.element.getBoundingClientRect();
+    const width = win.element.offsetWidth || rect.width || FALLBACK_WIDTH_PX;
+    const height = win.element.offsetHeight || rect.height || FALLBACK_HEIGHT_PX;
+    const order = dockedOrder();
+    const originIndex = order.indexOf(win);
+    const others = order.filter((card) => card !== win);
+    const rowShift = (win.docked ? height : dockedHeight(win)) + DOCK_GAP_PX;
+
+    // Cards after the dragged one rise into its space once it lifts, so slots use that layout.
+    const slots = others.map((card, index) => {
+      const box = card.element.getBoundingClientRect();
+      const rise = originIndex >= 0 && index >= originIndex ? rowShift : 0;
+
+      return { top: box.top - rise, bottom: box.bottom - rise };
+    });
+
+    return {
+      win,
+      wasDocked: win.docked,
+      others,
+      originIndex,
+      slots,
+      rowShift,
+      scrollStart: dockBox.scrollTop,
+      scrollShift: 0,
+      zoneRight: dockZoneRight(),
+      bounds: freeBounds(width, height),
+      width: rect.width || width,
+      grabX: event.clientX - (win.docked ? rect.left : win.left),
+      grabY: event.clientY - (win.docked ? rect.top : win.top),
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft: win.left,
+      startTop: win.top,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      gap: null,
+      frame: null,
+      slideFrame: null,
+      isLifted: false,
+      isSliding: false,
+      isFinished: false,
+    };
+  }
+
+  // A floating card docks at the fixed width and default scale, so the gap reserves that height.
+  function dockedHeight(win: WindowState): number {
+    const preview = win.element.cloneNode(true) as HTMLElement;
+    preview.classList.add("marker-docked");
+    preview.style.cssText = "visibility: hidden; --marker-scale: 1";
+    hostBox.append(preview);
+    const height = preview.offsetHeight || FALLBACK_HEIGHT_PX;
+    preview.remove();
+
+    return height;
   }
 
   // The left strip under the toolbar takes drops, even while the dock hides empty.
-  function isOverDockArea(clientX: number): boolean {
+  function dockZoneRight(): number {
     try {
-      if (windows.some((win) => win.docked)) {
-        const rect = dockBox.getBoundingClientRect?.();
-        if (rect && rect.width > 0) {
-          return clientX <= rect.right + DOCK_GAP_PX * DOCK_EDGE_GRACE_MULTIPLE;
-        }
-      }
+      const rect = windows.some((win) => win.docked) ? dockBox.getBoundingClientRect?.() : null;
+      if (rect && rect.width > 0) return rect.right + DOCK_GAP_PX * DOCK_EDGE_GRACE_MULTIPLE;
     } catch {
       // A test double without geometry still takes the left strip as the dock.
     }
-    return clientX <= DOCK_DROP_ZONE_PX;
+
+    return DOCK_DROP_ZONE_PX;
+  }
+
+  // The dragged card never moves in the DOM, so a docked one lifts out of the flow in place.
+  function liftCard(drag: DragState) {
+    const { win } = drag;
+    drag.isLifted = true;
+    win.element.classList.add("marker-lifted");
+
+    if (drag.wasDocked) {
+      win.element.style.width = `${drag.width}px`;
+      dockBox.classList.add("marker-dock-lifting");
+      bringToFront(win);
+      // The cards below hold their place for one frame, so closing the gap can animate.
+      setGap(drag, drag.originIndex);
+      // Lifting shortens the dock, so the browser may have scrolled it back.
+      drag.scrollShift = dockBox.scrollTop - drag.scrollStart;
+    }
+
+    drag.slideFrame = requestFrame(() => {
+      drag.slideFrame = null;
+      dockBox.classList.add("marker-dock-sliding");
+      drag.isSliding = true;
+      updateGap(drag);
+    });
+  }
+
+  function endLift(drag: DragState) {
+    const { win } = drag;
+    if (drag.frame !== null) cancelFrame(drag.frame);
+    if (drag.slideFrame !== null) cancelFrame(drag.slideFrame);
+    drag.frame = null;
+    drag.slideFrame = null;
+
+    dockBox.classList.remove("marker-dock-sliding", "marker-dock-lifting");
+    setGap(drag, null);
+    win.element.classList.remove("marker-lifted");
+
+    if (drag.isLifted && drag.wasDocked) {
+      win.element.style.left = "";
+      win.element.style.top = "";
+      win.element.style.width = "";
+    }
+  }
+
+  function placeCard(drag: DragState) {
+    const { win } = drag;
+    const next = clampToBounds(drag.bounds, drag.lastX - drag.grabX, drag.lastY - drag.grabY);
+    win.left = next.left;
+    win.top = next.top;
+    win.element.style.left = `${win.left}px`;
+    win.element.style.top = `${win.top}px`;
+  }
+
+  // The dock slot under the pointer, or null over the free map.
+  function gapAt(drag: DragState): number | null {
+    if (drag.lastX > drag.zoneRight) return null;
+
+    return insertionIndex(drag.slots, drag.lastY + drag.scrollShift);
+  }
+
+  function updateGap(drag: DragState) {
+    const gap = gapAt(drag);
+    if (gap !== drag.gap) setGap(drag, gap);
+  }
+
+  // Cards from the gap down slide aside by transform, so no layout is read or changed.
+  function setGap(drag: DragState, gap: number | null) {
+    drag.gap = gap;
+    // Slid cards leave the dock's layout, so padding keeps the last one inside its scroll range.
+    dockBox.style.paddingBottom = gap === null ? "" : `${drag.rowShift}px`;
+
+    drag.others.forEach((card, index) => {
+      const slides = gap !== null && index >= gap;
+      card.element.style.transform = slides ? `translateY(${drag.rowShift}px)` : "";
+    });
+  }
+
+  // The card settles from where it was released, so a drop reads as a move and not a jump.
+  function glideFrom(win: WindowState, from: { left: number; top: number }) {
+    const to = win.element.getBoundingClientRect();
+    const offsetX = from.left - to.left;
+    const offsetY = from.top - to.top;
+    if (offsetX === 0 && offsetY === 0) return;
+    if (prefersReducedMotion()) return;
+
+    let frame: number | null = null;
+    // Docking cancels the card's width and height transitions, which must not end the glide.
+    const onEnd = (event: Event) => {
+      if (event.target === win.element && (event as TransitionEvent).propertyName === "transform") {
+        finish();
+      }
+    };
+    const finish = () => {
+      if (frame !== null) cancelFrame(frame);
+      win.element.classList.remove("marker-glide");
+      win.element.style.transform = "";
+      win.element.removeEventListener("transitionend", onEnd);
+      win.element.removeEventListener("transitioncancel", onEnd);
+      win.endGlide = null;
+    };
+
+    win.endGlide = finish;
+    win.element.style.transform = `translate(${offsetX}px, ${offsetY}px)`;
+    frame = requestFrame(() => {
+      frame = null;
+      win.element.classList.add("marker-glide");
+      win.element.style.transform = "";
+      win.element.addEventListener("transitionend", onEnd);
+      win.element.addEventListener("transitioncancel", onEnd);
+    });
+  }
+
+  function requestFrame(callback: () => void): number {
+    if (!view) {
+      callback();
+      return 0;
+    }
+
+    return view.requestAnimationFrame(callback);
+  }
+
+  function cancelFrame(frame: number) {
+    view?.cancelAnimationFrame(frame);
   }
 
   // Docked cards in the order they show, so drops follow the display and not the store.
@@ -866,76 +1009,11 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     const ordered: WindowState[] = [];
 
     for (const child of [...dockBox.children]) {
-      if (child === dropLine) continue;
       const card = windows.find((win) => win.element === child);
       if (card && !card.destroyed && card.docked) ordered.push(card);
     }
 
     return ordered;
-  }
-
-  // The slot among docked cards for a drop at a client height, skipping the dragged card.
-  function dropIndexAt(clientY: number, dragged: WindowState): number {
-    const cards = dockedOrder().filter((win) => win !== dragged);
-    const rects: { top: number; bottom: number }[] = [];
-
-    for (const card of cards) {
-      try {
-        const rect = card.element.getBoundingClientRect?.();
-        if (rect && rect.height > 0) {
-          rects.push({ top: rect.top, bottom: rect.bottom });
-          continue;
-        }
-      } catch {
-        // A card without geometry keeps its DOM order without moving the slot.
-      }
-
-      const order = dockedOrder();
-      const at = order.indexOf(dragged);
-      return at < 0 ? order.length : at;
-    }
-
-    return insertionIndex(rects, clientY);
-  }
-
-  function dockCount(): number {
-    return windows.filter((win) => win.docked && !win.destroyed).length;
-  }
-
-  // The line previews the slot without moving cards, so the drop has no surprise.
-  function showDropLine(index: number) {
-    if (!dropLine) {
-      dropLine = doc.createElement("div");
-      dropLine.className = "marker-drop-line";
-    }
-    const siblings = [...dockBox.children].filter((child) => child !== dropLine);
-    const before = siblings[index] ?? null;
-    if (before) dockBox.insertBefore(dropLine, before);
-    else dockBox.append(dropLine);
-    dockBox.hidden = false;
-  }
-
-  function hideDropLine() {
-    dropLine?.remove();
-    updateDocked();
-  }
-
-  // Reordering previews in place, so the line and the cards agree while dragging.
-  function previewDockOrder(dragged: WindowState, index: number) {
-    const siblings = [...dockBox.children].filter(
-      (child) => child !== dragged.element && child !== dropLine,
-    );
-    const before = siblings[index] ?? null;
-    if (before) dockBox.insertBefore(dragged.element, before);
-    else dockBox.append(dragged.element);
-
-    if (dropLine) {
-      const placed = [...dockBox.children].filter((child) => child !== dropLine);
-      const at = placed.indexOf(dragged.element);
-      const lineBefore = placed[index >= at ? index + 1 : index] ?? null;
-      if (lineBefore) dockBox.insertBefore(dropLine, lineBefore);
-      else dockBox.append(dropLine);
-    }
   }
 
   function startRename(win: WindowState) {
@@ -979,6 +1057,7 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
   function destroyRecord(win: WindowState) {
     win.destroyed = true;
     win.cancelDrag?.();
+    win.endGlide?.();
     win.sizeObserver?.disconnect();
     win.sizeObserver = null;
     if (selected === win) selected = null;
@@ -994,6 +1073,46 @@ export function mountSceneMarkers(options: SceneMarkerOptions): SceneMarkers {
     if (!Number.isFinite(value)) return 1;
     return Math.min(MAX_SCALE, Math.max(MIN_SCALE, value));
   }
+}
+
+/** The free map area a floating window's top left corner stays inside. */
+interface FreeBounds {
+  minLeft: number;
+  maxLeft: number;
+  minTop: number;
+  maxTop: number;
+}
+
+/** What one card drag measured at its start and where it stands now. */
+interface DragState {
+  win: WindowState;
+  wasDocked: boolean;
+  /** The other docked cards in display order, with their slots as they sit once the card lifts. */
+  others: WindowState[];
+  slots: { top: number; bottom: number }[];
+  originIndex: number;
+  /** How far cards below a gap slide, the card's docked height plus the dock gap. */
+  rowShift: number;
+  /** The dock's scroll offset at the start, and how far it has moved since. */
+  scrollStart: number;
+  scrollShift: number;
+  zoneRight: number;
+  bounds: FreeBounds;
+  width: number;
+  grabX: number;
+  grabY: number;
+  startX: number;
+  startY: number;
+  startLeft: number;
+  startTop: number;
+  lastX: number;
+  lastY: number;
+  gap: number | null;
+  frame: number | null;
+  slideFrame: number | null;
+  isLifted: boolean;
+  isSliding: boolean;
+  isFinished: boolean;
 }
 
 /** One marker window with its pin, holding copies of the latest rows. */
@@ -1022,6 +1141,8 @@ interface WindowState {
   hiddenOptions: ReadoutOptions;
   sizeObserver: ResizeObserver | null;
   cancelDrag: (() => void) | null;
+  /** Ends a drop glide in progress, leaving the card in its slot. */
+  endGlide: (() => void) | null;
   docked: boolean;
   collapsed: boolean;
   renaming: boolean;
@@ -1097,6 +1218,7 @@ function buildRecord(doc: Document, marker: Marker, onReady: () => void): Window
     hiddenOptions: { detail: "finest", onReady, showHidden: true },
     sizeObserver: null,
     cancelDrag: null,
+    endGlide: null,
     docked: false,
     collapsed: false,
     renaming: false,
@@ -1213,6 +1335,13 @@ function isInBbox(lat: number, lng: number, bbox: Bbox): boolean {
   const [west, south, east, north] = bbox;
 
   return lat >= south && lat <= north && lng >= west && lng <= east;
+}
+
+function clampToBounds(bounds: FreeBounds, left: number, top: number) {
+  return {
+    left: Math.min(Math.max(bounds.minLeft, left), bounds.maxLeft),
+    top: Math.min(Math.max(bounds.minTop, top), bounds.maxTop),
+  };
 }
 
 function formatCoordinate(value: number) {
