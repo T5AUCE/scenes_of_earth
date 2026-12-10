@@ -126,6 +126,9 @@ class FieldView implements LayerView {
   // Arrays of steps whose picture was accepted, so the readout follows what shows and not what loaded.
   private readonly paintedValues = new Map<number, Float32Array>();
   private displayedStep = -1;
+  // True when the step the picture shows lies outside the time axis, as opposed to not yet painted.
+  private isDisplayedMissing = false;
+  private readonly guardedReady = new WeakMap<() => void, () => void>();
   // Readouts that found no accepted paint yet, told once when one is shown.
   private readonly paintWaiting = new Set<() => void>();
   private readonly valueReader: ValueReader;
@@ -516,13 +519,13 @@ class FieldView implements LayerView {
     // A painted image shows at once, so a pause never waits on the decoded values.
     if (this.draw === "colour" && this.fade.select(this.shownStep)) {
       this.followDominant(this.shownStep);
-      this.displayedStep = this.shownStep;
+      this.display(this.shownStep);
     } else if (this.draw === "isolines" && this.isolines?.holds(this.shownStep)) {
       this.isolines.select(this.shownStep);
-      this.displayedStep = this.shownStep;
+      this.display(this.shownStep);
     } else if (this.draw === "dots" && this.marksFade.has(this.shownStep)) {
       this.showMarks(this.marksFade.get(this.shownStep)!);
-      this.displayedStep = this.shownStep;
+      this.display(this.shownStep);
     }
 
     void this.drawLatestStep(this.shownStep);
@@ -546,7 +549,7 @@ class FieldView implements LayerView {
       if (this.isolines!.frame(step, nextStep, mix)) {
         const isNextHeld = nextStep < 0 || this.isolines!.holds(nextStep);
         const shownMix = prefersReducedMotion() ? 0 : mix;
-        this.displayedStep = this.dominantStep(step, nextStep, shownMix, isNextHeld);
+        this.display(this.dominantStep(step, nextStep, shownMix, isNextHeld));
       }
 
       this.refillIsolines(next, nextStep);
@@ -571,12 +574,17 @@ class FieldView implements LayerView {
 
     if (this.fade.frame(keyOf(step), keyOf(nextStep), mix)) {
       const isNextHeld = nextStep < 0 || this.fade.holds(nextStep);
-      this.displayedStep = this.dominantStep(step, nextStep, mix, isNextHeld);
+      this.display(this.dominantStep(step, nextStep, mix, isNextHeld));
     }
 
     this.followDominant(mix < 0.5 ? step : nextStep);
 
     if (nextStep >= 0) this.fade.prepare(nextStep, () => this.loadNext(nextStep));
+  }
+
+  private display(step: number) {
+    this.displayedStep = step;
+    this.isDisplayedMissing = step < 0;
   }
 
   // The picture shows the incoming step from the fade midpoint on, once that step is painted.
@@ -613,7 +621,7 @@ class FieldView implements LayerView {
     if (isMissing) return;
 
     this.showFade(from, to, mix);
-    this.displayedStep = this.dominantStep(step, nextStep, mix, true);
+    this.display(this.dominantStep(step, nextStep, mix, true));
   }
 
   // A layer that draws nothing yet still follows the label's step.
@@ -837,6 +845,7 @@ class FieldView implements LayerView {
 
   private hideStep() {
     this.displayedStep = -1;
+    this.isDisplayedMissing = this.shownStep < 0;
     this.fade.hide();
     this.marks?.setDots(false);
     this.marks?.setHatch(false);
@@ -945,7 +954,7 @@ class FieldView implements LayerView {
 
   private showValues(step: number, values: Float32Array) {
     this.keepValues(step, values);
-    this.displayedStep = step;
+    this.display(step);
 
     const waiting = [...this.paintWaiting];
     this.paintWaiting.clear();
@@ -966,6 +975,9 @@ class FieldView implements LayerView {
     const { layer, shift } = this.context;
     const onReady = options?.onReady;
     const showHidden = options?.showHidden === true;
+    const isMissing =
+      this.draw === null ? showHidden && this.shownStep < 0 : this.isDisplayedMissing;
+    if (options?.reportMissing && isMissing) return this.missingReading(lng, lat, onReady);
     if (this.draw === null) {
       if (!showHidden) return null;
       return this.silentReadout(layer, shift, lng, lat, onReady);
@@ -984,6 +996,29 @@ class FieldView implements LayerView {
     const note = this.sourceNote(this.displayedStep, cell, onReady);
 
     return this.valueReader.read(values, cell, this.units, note);
+  }
+
+  // A pin outside the area, or whose membership is unknown, gets no reading even for a missing step.
+  private missingReading(lng: number, lat: number, onReady?: () => void): LayerReading | null {
+    const { layer, shift } = this.context;
+    const mask = this.areaMask(this.maskState === "failed" ? undefined : this.whileAlive(onReady));
+
+    return areaCell(layer.grid, shift, lng, lat, mask) === null ? null : this.silentMissing;
+  }
+
+  // The mask's own waiting list outlives destroy, so a missing-step wait must check it still lives.
+  private whileAlive(onReady?: () => void) {
+    if (!onReady) return undefined;
+
+    let guarded = this.guardedReady.get(onReady);
+    if (!guarded) {
+      guarded = () => {
+        if (this.alive) onReady();
+      };
+      this.guardedReady.set(onReady, guarded);
+    }
+
+    return guarded;
   }
 
   // Hidden reads decode without drawing, notifying only for the current step.

@@ -721,23 +721,31 @@ body.scene-entering .inspect-lens {
 .marker-pin.marker-selected {
   box-shadow:
     0 0 0 2px #fff,
-    0 0 0 5px var(--marker-color, #333);
+    0 0 0 5px var(--marker-color, #333),
+    0 0 10px 5px color-mix(in srgb, var(--marker-color, #333) 55%, transparent);
 }
 
 /* The dock stacks windows under the toolbar on the left above the time bar. */
 #marker-dock {
   position: absolute;
-  top: 84px;
-  left: 8px;
+  top: 76px;
+  left: 0;
   z-index: 1;
   display: flex;
   flex-direction: column;
   gap: 8px;
   box-sizing: border-box;
-  width: 264px;
-  max-height: calc(100% - 84px - var(--marker-dock-bottom, 8px));
+  /* The padding keeps the outer rings and glow of the first and last cards from being clipped. */
+  padding: 8px;
+  /* The dock grows by its scroll bar, so the cards keep their full 264 px width. */
+  width: fit-content;
+  /* An empty dock still shows a card-wide drop zone while a card is dragged. */
+  min-width: 280px;
+  max-height: calc(100% - 76px - var(--marker-dock-bottom, 8px));
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
 }
 
 /* The dock outlines as a drop zone only while a card drags, even when empty. */
@@ -780,6 +788,7 @@ body.scene-entering .inspect-lens {
   background: var(--panel-background);
   box-shadow: var(--panel-outline);
   resize: both;
+  cursor: grab;
   transition:
     width 150ms ease-out,
     height 150ms ease-out,
@@ -799,6 +808,11 @@ body.scene-entering .inspect-lens {
   box-shadow:
     var(--panel-outline),
     0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+.marker-window.marker-lifted .marker-name,
+.marker-window.marker-lifted .marker-head button {
+  cursor: grabbing;
 }
 
 .marker-window.marker-docked.marker-lifted {
@@ -837,8 +851,8 @@ body.scene-entering .inspect-lens {
 .marker-window.marker-selected {
   box-shadow:
     var(--panel-outline),
-    0 0 0 2px #fff,
-    0 0 0 5px var(--marker-color);
+    0 0 0 3px var(--marker-color),
+    0 0 12px 4px color-mix(in srgb, var(--marker-color) 55%, transparent);
 }
 
 .marker-window.marker-pulse {
@@ -851,7 +865,7 @@ body.scene-entering .inspect-lens {
   }
 
   30% {
-    scale: 1.03;
+    scale: 1.06;
   }
 
   100% {
@@ -883,7 +897,15 @@ body.scene-entering #marker-dock {
   padding: 4px 6px;
   border-radius: 4px 4px 0 0;
   color: #fff;
-  cursor: move;
+}
+
+.marker-window .marker-editor {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-weight: bold;
 }
 
 .marker-window .marker-name {
@@ -893,6 +915,7 @@ body.scene-entering #marker-dock {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: bold;
+  cursor: text;
 }
 
 .marker-window .marker-head button {
@@ -927,8 +950,9 @@ body.scene-entering #marker-dock {
 }
 
 .marker-window .marker-row {
-  display: flex;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(60%);
+  column-gap: 8px;
   align-items: baseline;
 }
 
@@ -936,14 +960,31 @@ body.scene-entering #marker-dock {
   display: none;
 }
 
+.marker-window .marker-field,
+.marker-window .marker-value,
+.marker-window .marker-note {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .marker-window .marker-field {
   font-weight: bold;
 }
 
+.marker-window .marker-value {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The note line is always reserved at one fixed height, so a note arriving never moves the cards. */
 .marker-window .marker-note {
-  margin-left: auto;
+  grid-column: 1 / -1;
+  box-sizing: border-box;
+  height: calc(14px * var(--marker-scale));
   color: #666;
   font-size: calc(11px * var(--marker-scale));
+  line-height: calc(14px * var(--marker-scale));
 }
 
 .marker-window .marker-empty {
@@ -2269,4 +2310,23 @@ body.scene-mode .maplibregl-ctrl-scale {
 .chart-points circle:focus-visible {
   outline: 2px solid #124;
   outline-offset: 2px;
+}
+
+/* Hover and keyboard focus hint that the name edits, while the resting title stays clean. */
+.marker-window .marker-name:hover,
+.marker-window .marker-name:focus-visible {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+.marker-window .marker-name:hover::after,
+.marker-window .marker-name:focus-visible::after {
+  content: " \270e";
+  opacity: 0.6;
+}
+
+.marker-window .marker-name.marker-unnamed:hover::after,
+.marker-window .marker-name.marker-unnamed:focus-visible::after {
+  content: " \2013 add name \270e";
+  font-weight: normal;
 }

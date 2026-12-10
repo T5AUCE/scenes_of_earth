@@ -918,6 +918,103 @@ test("a hidden readout ignores a stale step and reports a failed one", async () 
   assert.equal(view.readout!(0.5, 1.5, hiddenOptions)?.text, "No data");
 });
 
+test("a marker read reports a date before the first step as No data and Inspect gets null", async () => {
+  const { view, flush } = mountIsolineField(READOUT_STEPS);
+  view.show("isolines");
+  view.setTime(TIMES[0]);
+  await flush();
+  view.setTime("2020-01-01");
+  view.readout!(0.5, 1.5, { reportMissing: true });
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5, { reportMissing: true })?.text, "No data");
+  assert.equal(view.readout!(0.5, 1.5), null);
+});
+
+const MARKER: ReadoutOptions = { reportMissing: true };
+
+test("a marker read follows the displayed step into a date past the end of the axis", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"], "2026-10-01");
+  await showFirstStep(view, flush);
+  view.setTime(TIMES[1]);
+  await flush();
+  await startReadout(view, flush);
+  view.setFrame!(TIMES[1], TIMES[2], 0);
+  await flush();
+
+  view.setFrame!(TIMES[1], TIMES[2], 0.25);
+  assert.equal(view.readout!(0.5, 1.5, MARKER)?.text, "10");
+
+  view.setFrame!(TIMES[1], TIMES[2], 0.75);
+  assert.equal(view.readout!(0.5, 1.5, MARKER)?.text, "No data");
+  assert.equal(view.readout!(0.5, 1.5), null);
+});
+
+test("a marker read follows the displayed step out of a date before the axis", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"], "2026-11-01", TIMES.slice(1));
+  view.show("colour");
+  view.setTime("2026-08-01");
+  view.readout!(0.5, 1.5, MARKER);
+  await flush();
+  view.setFrame!("2026-08-01", TIMES[1], 0);
+  await flush();
+
+  view.setFrame!("2026-08-01", TIMES[1], 0.25);
+  assert.equal(view.readout!(0.5, 1.5, MARKER)?.text, "No data");
+
+  view.setFrame!("2026-08-01", TIMES[1], 0.75);
+  assert.equal(view.readout!(0.5, 1.5, MARKER)?.text, "1");
+});
+
+test("a marker read of a missing step gives no reading outside the grid or area", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"], "2026-10-01");
+  (globalThis as Record<string, unknown>).fieldMask = Uint8Array.of(1, 0, 1, 1);
+  await showFirstStep(view, flush);
+  await startReadout(view, flush);
+  view.setTime(TIMES[2]);
+
+  assert.equal(view.readout!(0.5, 1.5, MARKER)?.text, "No data");
+  assert.equal(view.readout!(2.5, 1.5, MARKER), null);
+  assert.equal(view.readout!(1.5, 1.5, MARKER), null);
+
+  view.show(null);
+  const hidden: ReadoutOptions = { ...MARKER, showHidden: true };
+  view.readout!(0.5, 1.5, hidden);
+  await flush();
+
+  assert.equal(view.readout!(0.5, 1.5, hidden)?.text, "No data");
+  assert.equal(view.readout!(2.5, 1.5, hidden), null);
+  assert.equal(view.readout!(1.5, 1.5, hidden), null);
+});
+
+test("a marker read of a missing step waits for an unknown mask and then calls back", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"], "2026-10-01");
+  view.show("colour");
+  view.setTime(TIMES[2]);
+  let calls = 0;
+  const options: ReadoutOptions = { ...MARKER, onReady: () => calls++ };
+
+  assert.equal(view.readout!(0.5, 1.5, options), null);
+  await flush();
+
+  assert.equal(calls, 1);
+  assert.equal(view.readout!(0.5, 1.5, options)?.text, "No data");
+});
+
+test("destroying the layer drops a missing-step read still waiting for the mask", async () => {
+  const { view, flush } = mountWithEncodings(READOUT_STEPS, ["ramp"], "2026-10-01");
+  view.show("colour");
+  view.setTime(TIMES[2]);
+  let calls = 0;
+  const options: ReadoutOptions = { ...MARKER, onReady: () => calls++ };
+
+  assert.equal(view.readout!(0.5, 1.5, options), null);
+  view.destroy();
+  await flush();
+
+  assert.equal(calls, 0);
+});
+
 async function prepareStep(
   view: ReturnType<typeof createSeriesView>,
   flush: () => Promise<void>,

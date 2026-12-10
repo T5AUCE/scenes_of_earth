@@ -890,6 +890,159 @@ test("a hidden readout reports a failed half as No data without throwing", async
   );
 });
 
+test("a readout asked before the pair is painted is notified once the pair is accepted", async () => {
+  const { view, flush } = mountFadingBlend();
+  let calls = 0;
+  const options: ReadoutOptions = { onReady: () => calls++ };
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+
+  assert.deepEqual(view.readouts!(0.5, 1.5, options), []);
+  assert.deepEqual(view.readouts!(0.5, 1.5, options), []);
+  await flush();
+
+  assert.equal(calls, 1);
+  await flush();
+  assert.equal(calls, 1);
+});
+
+test("destroying the blend drops readouts still waiting for a paint", async () => {
+  const { view, flush } = mountFadingBlend();
+  let calls = 0;
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  view.readouts!(0.5, 1.5, { onReady: () => calls++ });
+  view.destroy();
+  await flush();
+
+  assert.equal(calls, 0);
+});
+
+test("a marker read reports an input outside its time axis as No data and Inspect omits it", async () => {
+  const { view, flush } = mountFadingBlend(FADE_TIMES, FADE_TIMES, "2026-10-01");
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  await flush();
+  view.readouts!(0.5, 1.5);
+  await flush();
+
+  view.setTime("2026-10-20");
+  const marker: ReadoutOptions = { reportMissing: true };
+  const missing = view.readouts!(0.5, 1.5, marker).map((row) => [row.title, row.text]);
+  assert.deepEqual(missing, [["temperature", "No data"]]);
+
+  const hidden: ReadoutOptions = { reportMissing: true, showHidden: true };
+  view.show(null);
+  view.readouts!(0.5, 1.5, hidden);
+  assert.deepEqual(
+    view.readouts!(0.5, 1.5, hidden).map((row) => row.text),
+    ["No data"],
+  );
+  assert.deepEqual(view.readouts!(0.5, 1.5, { showHidden: true }), []);
+});
+
+test("a marker read follows the displayed step across the end of an input's axis", async () => {
+  const { view, flush } = mountFadingBlend(FADE_TIMES, FADE_TIMES, "2026-10-01");
+  view.show("colour");
+  view.setTime(FADE_TIMES[1]);
+  await flush();
+  view.readouts!(0.5, 1.5);
+  await flush();
+  view.setFrame!(FADE_TIMES[1], FADE_TIMES[2], 0);
+  await flush();
+  const marker: ReadoutOptions = { reportMissing: true };
+  const titles = () => view.readouts!(0.5, 1.5, marker).map((row) => `${row.title}:${row.text}`);
+
+  view.setFrame!(FADE_TIMES[1], FADE_TIMES[2], 0.25);
+  assert.equal(titles().includes("temperature:No data"), false);
+
+  view.setFrame!(FADE_TIMES[1], FADE_TIMES[2], 0.75);
+  assert.deepEqual(titles(), ["temperature:No data"]);
+  assert.deepEqual(view.readouts!(0.5, 1.5), []);
+});
+
+test("a marker read follows the displayed step out of a date before an input's axis", async () => {
+  const { view, flush } = mountFadingBlend(FADE_TIMES, FADE_TIMES.slice(1));
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  await flush();
+  view.readouts!(0.5, 1.5, { reportMissing: true });
+  await flush();
+  view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0);
+  await flush();
+  const marker: ReadoutOptions = { reportMissing: true };
+  const titles = () => view.readouts!(0.5, 1.5, marker).map((row) => `${row.title}:${row.text}`);
+
+  view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0.25);
+  assert.deepEqual(titles(), ["temperature:No data"]);
+
+  view.setFrame!(FADE_TIMES[0], FADE_TIMES[1], 0.75);
+  assert.equal(titles().includes("temperature:No data"), false);
+});
+
+test("a marker read of a missing input gives no row outside the grid or area", async () => {
+  const { view, flush } = mountFadingBlend(FADE_TIMES, FADE_TIMES, "2026-10-01");
+  Object.assign(globalThis, { blendMask: Uint8Array.of(1, 0, 1, 1) });
+
+  try {
+    view.show("colour");
+    view.setTime(FADE_TIMES[0]);
+    await flush();
+    view.readouts!(0.5, 1.5);
+    await flush();
+    view.setTime("2026-10-20");
+    const marker: ReadoutOptions = { reportMissing: true };
+    const hidden: ReadoutOptions = { reportMissing: true, showHidden: true };
+
+    assert.equal(view.readouts!(0.5, 1.5, marker).length, 1);
+    assert.deepEqual(view.readouts!(2.5, 1.5, marker), []);
+    assert.deepEqual(view.readouts!(1.5, 1.5, marker), []);
+
+    view.show(null);
+    view.readouts!(0.5, 1.5, hidden);
+    await flush();
+
+    assert.equal(view.readouts!(0.5, 1.5, hidden).length, 1);
+    assert.deepEqual(view.readouts!(2.5, 1.5, hidden), []);
+    assert.deepEqual(view.readouts!(1.5, 1.5, hidden), []);
+  } finally {
+    Reflect.deleteProperty(globalThis, "blendMask");
+  }
+});
+
+test("destroying the blend drops a missing-step read still waiting for a mask", async () => {
+  const { view, flush } = mountFadingBlend(FADE_TIMES, FADE_TIMES, "2026-10-01");
+  view.show("colour");
+  view.setTime("2026-10-20");
+  let calls = 0;
+
+  assert.deepEqual(view.readouts!(0.5, 1.5, { reportMissing: true, onReady: () => calls++ }), []);
+  view.destroy();
+  await flush();
+
+  assert.equal(calls, 0);
+});
+
+test("an Inspect read before any paint computes no fallback steps", async () => {
+  const { view } = mountFadingBlend();
+  view.show("colour");
+  view.setTime(FADE_TIMES[0]);
+  const counted = view as unknown as { stepsAt: (time: string) => unknown };
+  const original = counted.stepsAt.bind(view);
+  let calls = 0;
+  counted.stepsAt = (time) => {
+    calls += 1;
+    return original(time);
+  };
+
+  view.readouts!(0.5, 1.5);
+  view.readouts!(0.5, 1.5, { onReady: () => {} });
+
+  assert.equal(calls, 0);
+  view.readouts!(0.5, 1.5, { reportMissing: true });
+  assert.equal(calls, 1);
+});
+
 test("hidden and shown again reads the retained image without waiting for a pending step", async () => {
   const { view, flush, opacities } = mountFadingBlend();
   view.show("colour");

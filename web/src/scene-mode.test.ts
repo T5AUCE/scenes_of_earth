@@ -4507,6 +4507,7 @@ test("the marker dock stays above the time bar and footer", async (context) => {
 
   const INNER_HEIGHT_PX = 800;
   const TIME_BAR_BOTTOM_PX = 28;
+  const SCALE_TOP_PX = 720; // the scale rides above the footer by a transform
   let footerHeight = 40;
   let barHeight = 50;
   const values: Record<string, string> = {};
@@ -4515,6 +4516,17 @@ test("the marker dock stays above the time bar and footer", async (context) => {
     constructor(private readonly kind: string) {}
 
     getBoundingClientRect() {
+      if (this.kind === "scale") {
+        return {
+          top: SCALE_TOP_PX,
+          bottom: SCALE_TOP_PX + 20,
+          height: 20,
+          left: 8,
+          right: 108,
+          width: 100,
+        };
+      }
+
       const height = this.kind === "footer" ? footerHeight : barHeight;
       const top =
         this.kind === "footer"
@@ -4524,6 +4536,7 @@ test("the marker dock stays above the time bar and footer", async (context) => {
     }
   }
   const footer = new DockingElement("footer");
+  const scale = new DockingElement("scale");
   const timeBar = new DockingElement("bar") as unknown as HTMLElement;
 
   (globalThis as Record<string, unknown>).Element = DockingElement;
@@ -4556,8 +4569,10 @@ test("the marker dock stays above the time bar and footer", async (context) => {
         },
       },
       getElementById: (id: unknown) => (id === "scene-tools" ? bar : null),
-      querySelector: (selector: string) =>
-        selector === ".maplibregl-ctrl-bottom-left" ? footer : null,
+      querySelector: (selector: string) => {
+        if (selector === ".maplibregl-ctrl-bottom-left") return footer;
+        return selector === ".maplibregl-ctrl-scale" ? scale : null;
+      },
     },
     history: { state: null, replaceState() {}, pushState() {}, back() {} },
     getComputedStyle: () => ({ getPropertyValue: () => "#faf8f3" }),
@@ -4568,8 +4583,8 @@ test("the marker dock stays above the time bar and footer", async (context) => {
   harness.geometry.resolve(FEATURE);
   await settle();
 
-  // The footer and the time bar both clear the tall dock stack on the left.
-  assert.equal(values["--marker-dock-bottom"], "86px");
+  // The lifted scale reaches 80 px, above the footer's 48 px and the time bar's 86 px.
+  assert.equal(values["--marker-dock-bottom"], "88px");
 
   footerHeight = 100;
   update!();
@@ -4579,7 +4594,7 @@ test("the marker dock stays above the time bar and footer", async (context) => {
   const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
   const dock = cssBlocks(sheet, "#marker-dock").join("\n");
 
-  assert.ok(dock.includes("overflow: auto"));
+  assert.ok(dock.includes("overflow-y: auto"));
   assert.ok(dock.includes("var(--marker-dock-bottom"));
 
   harness.mode.exit();
@@ -4619,7 +4634,7 @@ test("markers mount from the store, refresh on time and clear on exit", async (c
     store.dispatch({
       kind: "display",
       update: (display) => {
-        (display as { markers: unknown }).markers = [{ lat: 0, lng: 37, label: "" }];
+        (display as { markers: unknown }).markers = [{ letter: "A", lat: 0, lng: 37, label: "" }];
       },
     });
 
@@ -4631,6 +4646,7 @@ test("markers mount from the store, refresh on time and clear on exit", async (c
       kind: "display",
       update: (display) => {
         (display as { markers: unknown }).markers = Array.from({ length: 10 }, (_, index) => ({
+          letter: String.fromCharCode(65 + index),
           lat: 0,
           lng: 33 + index,
           label: "",

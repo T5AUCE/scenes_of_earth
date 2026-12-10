@@ -278,7 +278,7 @@ export interface DisplayTokens {
   dens: string; // `layer:multiple` entries, the dot density as a multiple of the default
   units: string; // `layer:unit` entries, the display unit for a convertible layer
   outline: string; // `on|off:colour:width`, the area outline with its width in pixels
-  markers?: string; // raw `lat:lng[:label]` items joined by commas, owned by display-state
+  markers?: string; // raw `C~lat:lng[:label]` items (letter, then position and label) joined by commas, owned by display-state
   charts?: string; // compact base64url JSON of the chart slice, owned by charts/state
 }
 
@@ -461,6 +461,12 @@ export interface ReadoutOptions {
    * cards set it while Show all layers is on, so hidden layers decode on demand instead.
    */
   showHidden?: boolean;
+  /**
+   * Reads a time step the layer does not hold as No data instead of leaving it out, so a caller
+   * that keeps the last value while data loads can tell loading from a missing step. Marker cards
+   * set it, while Inspect keeps leaving such inputs out.
+   */
+  reportMissing?: boolean;
 }
 
 /** Own a drawn layer's controls and time axis along with its legend and teardown. */

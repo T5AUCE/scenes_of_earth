@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 
 import { Window } from "happy-dom";
 
@@ -20,6 +20,7 @@ import {
   formatDisplayParams,
   MAX_MARKERS,
   markerColor,
+  markerLetter,
   parseMarkers,
 } from "./display-state.ts";
 import type { SceneStore } from "./scene-store.ts";
@@ -47,7 +48,7 @@ test("linked markers mount pins and windows with letter, colour and name", async
   );
   assert.equal(setup.pins[0].element.style.backgroundColor, cssOf(markerColor(0)!));
   assert.equal(setup.pins[1].element.style.backgroundColor, cssOf(markerColor(1)!));
-  assert.deepEqual(windowNames(setup.host), ["base", "B"]);
+  assert.deepEqual(windowNames(setup.host), ["A \u2013 base", "B"]);
   assert.deepEqual(windowCoords(setup.host), ["0.0000, 37.0000", "1.0000, 38.0000"]);
   assert.deepEqual(windowRows(setup.host)[0], [["Rainfall", "12 mm", ""]]);
 });
@@ -65,8 +66,8 @@ test("a Marker click adds a pin and updates the link while Pointer adds nothing"
   setup.tools.setTool("marker");
   setup.map.emit("click", { lngLat: { lng: 37, lat: 0 }, originalEvent: { target: canvas } });
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 0, lng: 37, label: "" }]);
-  assert.ok(linkOf(setup).includes("&markers=0:37"));
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 0, lng: 37, label: "" }]);
+  assert.ok(linkOf(setup).includes("&markers=A~0:37"));
   assert.deepEqual(windowNames(setup.host), ["A"]);
 });
 
@@ -123,8 +124,8 @@ test("pins drag only in Marker and the link follows the drag end", async (contex
   setup.pins[0].moveTo(38, 1);
   setup.pins[0].fireDragEnd();
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 1, lng: 38, label: "" }]);
-  assert.ok(linkOf(setup).includes("&markers=1:38"));
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 1, lng: 38, label: "" }]);
+  assert.ok(linkOf(setup).includes("&markers=A~1:38"));
 
   setup.tools.setTool("pointer");
 
@@ -139,7 +140,7 @@ test("a drag ending outside the bbox snaps the pin back with no link change", as
   setup.pins[0].moveTo(50, 1);
   setup.pins[0].fireDragEnd();
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 0, lng: 37, label: "" }]);
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 0, lng: 37, label: "" }]);
   assert.equal(linkOf(setup), before);
   assert.deepEqual([setup.pins[0].lng, setup.pins[0].lat], [37, 0]);
 });
@@ -156,22 +157,22 @@ test("an antimeridian drag outside the bbox snaps back while a valid one writes"
   setup.pins[0].moveTo(5, 1);
   setup.pins[0].fireDragEnd();
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 0, lng: 180.1, label: "" }]);
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 0, lng: 180.1, label: "" }]);
   assert.ok(Math.abs(setup.pins[0].lng - -179.9) < 1e-9);
 
   setup.pins[0].moveTo(-179.5, 1);
   setup.pins[0].fireDragEnd();
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 1, lng: 180.5, label: "" }]);
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 1, lng: 180.5, label: "" }]);
 
   const token = new URLSearchParams(linkOf(setup)).get("markers") ?? "";
   assert.deepEqual(parseMarkers(token, bbox), {
-    markers: [{ lat: 1, lng: 180.5, label: "" }],
+    markers: [{ letter: "A", lat: 1, lng: 180.5, label: "" }],
     dropped: false,
   });
 });
 
-test("delete removes the marker and reassigns the letters", async (context) => {
+test("delete keeps the letters and colours of the other markers", async (context) => {
   const setup = markerSetup(context, {
     markers: [
       { lat: 0, lng: 37, label: "" },
@@ -181,12 +182,38 @@ test("delete removes the marker and reassigns the letters", async (context) => {
 
   deleteFirst(setup);
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 1, lng: 38, label: "" }]);
-  assert.ok(linkOf(setup).includes("&markers=1:38"));
-  assert.deepEqual(windowNames(setup.host), ["A"]);
+  assert.deepEqual(storeMarkers(setup), [{ letter: "B", lat: 1, lng: 38, label: "" }]);
+  assert.ok(linkOf(setup).includes("&markers=B~1:38"));
+  assert.deepEqual(windowNames(setup.host), ["B"]);
   assert.equal(setup.pins[0].removed, true);
   assert.equal(setup.pins[1].removed, false);
-  assert.equal(setup.pins[1].element.textContent, "A");
+  assert.equal(setup.pins[1].element.textContent, "B");
+  assert.equal(setup.pins[1].element.style.backgroundColor, cssOf(markerColor(1)!));
+});
+
+test("a new pin takes the lowest free letter after a delete", async (context) => {
+  const setup = markerSetup(context, {
+    markers: [
+      { lat: 0, lng: 37, label: "" },
+      { lat: 1, lng: 38, label: "" },
+    ],
+  });
+  const canvas = setup.window.document.createElement("canvas");
+  setup.host.append(canvas);
+
+  deleteFirst(setup);
+  setup.tools.setTool("marker");
+  setup.map.emit("click", { lngLat: { lng: 39, lat: 2 }, originalEvent: { target: canvas } });
+
+  assert.deepEqual(
+    storeMarkers(setup).map((marker) => marker.letter),
+    ["A", "B"],
+  );
+  assert.ok(linkOf(setup).includes("&markers=A~2:39,B~1:38"));
+  assert.deepEqual(
+    setup.pins.filter((pin) => !pin.removed).map((pin) => pin.element.textContent),
+    ["B", "A"],
+  );
 });
 
 test("the Delete key removes the focused marker", async (context) => {
@@ -198,26 +225,176 @@ test("the Delete key removes the focused marker", async (context) => {
   assert.equal(storeMarkers(setup).length, 0);
 });
 
-test("double-clicking the title renames the marker and the link", async (context) => {
+test("clicking the title renames the marker and the link", async (context) => {
   const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
   const name = setup.host.querySelector(".marker-name") as HTMLElement;
-  name.dispatchEvent(new setup.window.MouseEvent("dblclick", { bubbles: true }));
+  clickName(setup, name);
 
   const input = setup.host.querySelector<HTMLInputElement>(".marker-rename")!;
-  assert.equal(input.value, "A");
+  assert.equal(input.value, "");
+  assert.equal(input.previousElementSibling?.textContent, "A \u2013");
 
   input.value = "home base";
   input.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 0, lng: 37, label: "home base" }]);
-  assert.ok(linkOf(setup).includes("&markers=0:37:home%20base"));
-  assert.deepEqual(windowNames(setup.host), ["home base"]);
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 0, lng: 37, label: "home base" }]);
+  assert.ok(linkOf(setup).includes("&markers=A~0:37:home%20base"));
+  assert.deepEqual(windowNames(setup.host), ["A \u2013 home base"]);
+});
+
+test("dragging from the name moves the card without renaming", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const name = setup.host.querySelector(".marker-name") as HTMLElement;
+  name.dispatchEvent(
+    new setup.window.PointerEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX: 50,
+      clientY: 50,
+      pointerId: 1,
+    }),
+  );
+  await dragTo(setup, 120, 160);
+  setup.window.document.dispatchEvent(
+    new setup.window.PointerEvent("pointerup", { bubbles: true, pointerId: 1 }),
+  );
+
+  assert.equal(setup.host.querySelector(".marker-rename"), null);
+});
+
+test("dragging from the card body over the dock docks it", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  const body = win.querySelector(".marker-coords") as HTMLElement;
+  pressAt(setup, body, 500, 200);
+  await dragTo(setup, 100, 500);
+  setup.window.document.dispatchEvent(
+    new setup.window.PointerEvent("pointerup", { bubbles: true, pointerId: 1 }),
+  );
+
+  assert.equal(win.parentElement, setup.dock);
+});
+
+test("pressing a card button never starts a drag", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  pressAt(setup, buttonNamed(win, "Collapse"), 100, 100);
+
+  assert.equal(setup.dock.classList.contains("marker-dock-active"), false);
+});
+
+test("pressing the resize corner never starts a drag", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  stubRect(win, 0, 0, 120);
+  const body = win.querySelector(".marker-body") as HTMLElement;
+  pressAt(setup, body, 260, 115);
+
+  assert.equal(setup.dock.classList.contains("marker-dock-active"), false);
+
+  pressAt(setup, body, 100, 100);
+
+  assert.equal(setup.dock.classList.contains("marker-dock-active"), true);
+});
+
+test("clicking the card body selects it without moving it", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  const body = win.querySelector(".marker-coords") as HTMLElement;
+  const { left, top } = win.style;
+  pressAt(setup, body, 100, 100);
+  setup.window.document.dispatchEvent(
+    new setup.window.PointerEvent("pointerup", { bubbles: true, pointerId: 1 }),
+  );
+  body.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(win.classList.contains("marker-selected"), true);
+  assert.equal(win.style.left, left);
+  assert.equal(win.style.top, top);
+  assert.equal(setup.host.querySelector(".marker-rename"), null);
+});
+
+test("pressing the card body before a drag never starts the rename", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const body = setup.windows[0].querySelector(".marker-coords") as HTMLElement;
+  pressAt(setup, body, 50, 50);
+  setup.window.document.dispatchEvent(
+    new setup.window.PointerEvent("pointerup", { bubbles: true, pointerId: 1 }),
+  );
+
+  assert.equal(setup.host.querySelector(".marker-rename"), null);
+});
+
+test("pressing Enter on the focused name starts the rename", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const name = setup.host.querySelector(".marker-name") as HTMLElement;
+  name.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+  assert.ok(setup.host.querySelector(".marker-rename"));
+});
+
+test("a renamed title keeps its own letter after other markers are deleted", async (context) => {
+  const setup = markerSetup(context, {
+    markers: [
+      { lat: 0, lng: 37, label: "" },
+      { lat: 1, lng: 38, label: "" },
+    ],
+  });
+  deleteFirst(setup);
+  clickName(setup, setup.host.querySelector(".marker-name") as HTMLElement);
+
+  const input = setup.host.querySelector<HTMLInputElement>(".marker-rename")!;
+  input.value = "Camp";
+  input.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+  assert.deepEqual(windowNames(setup.host), ["B \u2013 Camp"]);
+  assert.equal(setup.pins[1].element.textContent, "B");
+});
+
+test("clearing a name returns the title to the bare letter", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "Camp" }] });
+  clickName(setup, setup.host.querySelector(".marker-name") as HTMLElement);
+
+  const input = setup.host.querySelector<HTMLInputElement>(".marker-rename")!;
+  assert.equal(input.value, "Camp");
+  input.value = "  ";
+  input.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+  assert.deepEqual(windowNames(setup.host), ["A"]);
+});
+
+test("only an unnamed title carries the add-name cue class", async (context) => {
+  const setup = markerSetup(context, {
+    markers: [
+      { lat: 0, lng: 37, label: "" },
+      { lat: 1, lng: 38, label: "Camp" },
+    ],
+  });
+  const names = [...setup.host.querySelectorAll(".marker-name")];
+
+  assert.deepEqual(
+    names.map((name) => name.classList.contains("marker-unnamed")),
+    [true, false],
+  );
+});
+
+test("a long renamed label leaves the pin text as the single letter", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const name = setup.host.querySelector(".marker-name") as HTMLElement;
+  clickName(setup, name);
+
+  const input = setup.host.querySelector<HTMLInputElement>(".marker-rename")!;
+  input.value = "a very long marker name that must stay out of the pin";
+  input.dispatchEvent(new setup.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+  assert.equal(setup.pins[0].element.textContent, "A");
+  assert.ok(setup.pins[0].element.title.endsWith(storeMarkers(setup)[0].label));
 });
 
 test("a long rename keeps 32 characters without splitting the emoji", async (context) => {
   const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
   const name = setup.host.querySelector(".marker-name") as HTMLElement;
-  name.dispatchEvent(new setup.window.MouseEvent("dblclick", { bubbles: true }));
+  clickName(setup, name);
 
   const input = setup.host.querySelector<HTMLInputElement>(".marker-rename")!;
   input.value = `${"x".repeat(31)}😀${"y".repeat(10)}`;
@@ -355,7 +532,7 @@ test("static rows read once per position while series rows follow every step", a
   assert.equal(seriesCalls, 4);
 });
 
-test("a resized window re-clamps into the free map area", async (context) => {
+test("a card the user resizes re-clamps into the free map area", async (context) => {
   const ro = installResizeObserver(context);
   const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
   const win = setup.windows[0];
@@ -365,10 +542,39 @@ test("a resized window re-clamps into the free map area", async (context) => {
 
   assert.equal(win.style.left, "408px");
 
+  stubRect(win, 408, 84, 200);
+  pressAt(setup, win, 670, 280);
   stubSize(win, 500, 200);
   ro.fire(win);
 
   assert.equal(win.style.left, "192px");
+});
+
+test("content growing in a floating card never moves it", async (context) => {
+  const ro = installResizeObserver(context);
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  setup.window.innerWidth = 700;
+  dragWindow(setup, win, 500, 600);
+  const { left, top } = win.style;
+
+  stubSize(win, 264, 900);
+  ro.fire(win);
+
+  assert.deepEqual([win.style.left, win.style.top], [left, top]);
+});
+
+test("a viewport resize still clamps floating cards", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  dragWindow(setup, win, 500, 0);
+
+  assert.equal(win.style.left, "408px");
+
+  setup.window.innerWidth = 500;
+  setup.window.dispatchEvent(new setup.window.Event("resize"));
+
+  assert.equal(win.style.left, "228px");
 });
 
 test("resizing observes every floating window and stops on destroy", async (context) => {
@@ -686,7 +892,7 @@ test("pins share the scene's world copy and drags convert back", async (context)
   setup.pins[0].moveTo(38 - 360, 1);
   setup.pins[0].fireDragEnd();
 
-  assert.deepEqual(storeMarkers(setup), [{ lat: 1, lng: 38, label: "" }]);
+  assert.deepEqual(storeMarkers(setup), [{ letter: "A", lat: 1, lng: 38, label: "" }]);
 });
 
 test("destroy removes the pins, windows and dock entries", async (context) => {
@@ -1203,6 +1409,8 @@ test("the dock never scrolls sideways", () => {
   const dockRule = /\n#marker-dock \{[^}]*\}/.exec(sheet)?.[0] ?? "";
 
   assert.match(dockRule, /overflow-x:\s*hidden/);
+  assert.match(dockRule, /scrollbar-gutter:\s*stable/);
+  assert.match(dockRule, /width:\s*fit-content/);
 });
 
 test("a tall floating card opens a gap as tall as its docked height", async (context) => {
@@ -1229,12 +1437,12 @@ test("a tall floating card opens a gap as tall as its docked height", async (con
   assert.equal(first.style.transform, "translateY(98px)");
 });
 
-test("a shrinking result hides its retained row from layout and recovers", async (context) => {
+test("a reading that is pending keeps its last value, and an explicit No data replaces it", async (context) => {
   let temperature: LayerReading | null = {
     title: "Temperature",
     text: "21",
     unit: "°C",
-    sourceNote: null,
+    sourceNote: "from the previous month",
   };
   const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
   setup.views.push(
@@ -1243,24 +1451,22 @@ test("a shrinking result hides its retained row from layout and recovers", async
   );
   setup.markers.refresh();
 
-  assert.deepEqual(windowRows(setup.host)[0], [
-    ["Rainfall", "12 mm", ""],
-    ["Temperature", "21 °C", ""],
-  ]);
-
   temperature = null;
   setup.markers.refresh();
 
-  assert.deepEqual(windowRows(setup.host)[0], [["Rainfall", "12 mm", ""]]);
-  const rows = [...setup.host.querySelectorAll(".marker-row")];
-  assert.equal(rows.length, 2);
-  assert.equal((rows[0] as HTMLElement).hidden, false);
-  assert.equal((rows[1] as HTMLElement).hidden, true);
+  assert.deepEqual(windowRows(setup.host)[0], [
+    ["Rainfall", "12 mm", ""],
+    ["Temperature", "21 °C", "from the previous month"],
+  ]);
+  assert.equal(emptyText(setup.host), null);
 
-  // The flex rule would otherwise keep the hidden row visible, so the sheet names it.
-  const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
-  assert.ok(sheet.includes(".marker-window .marker-row[hidden]"));
-  assert.match(sheet, /\.marker-window \.marker-row\[hidden\]\s*\{\s*display:\s*none/);
+  temperature = { title: "Temperature", text: "No data", unit: "", sourceNote: null };
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0], [
+    ["Rainfall", "12 mm", ""],
+    ["Temperature", "No data", ""],
+  ]);
 
   temperature = { title: "Temperature", text: "22", unit: "°C", sourceNote: null };
   setup.markers.refresh();
@@ -1271,6 +1477,417 @@ test("a shrinking result hides its retained row from layout and recovers", async
   ]);
 });
 
+test("rows keep their count and a reserved note line while notes come and go", async (context) => {
+  let note: string | null = null;
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(
+    fieldView(() => ({ title: "Rainfall", text: "12", unit: "mm", sourceNote: note }), SERIES_TIME),
+    fieldView(() => null, SERIES_TIME),
+  );
+  setup.markers.refresh();
+  const noteBox = () => setup.host.querySelector(".marker-note") as HTMLElement;
+  const rowCount = () => windowRows(setup.host)[0].length;
+  const before = rowCount();
+
+  note = "Estimated from nearby cells";
+  setup.markers.refresh();
+
+  assert.equal(rowCount(), before);
+  assert.equal(noteBox().textContent, note);
+
+  note = null;
+  setup.markers.refresh();
+
+  assert.equal(rowCount(), before);
+  assert.equal(noteBox().textContent, "");
+});
+
+test("the sheet gives rows fixed geometry that the hidden rule still overrides", () => {
+  const sheet = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+
+  assert.match(sheet, /\.marker-window \.marker-row\[hidden\]\s*\{\s*display:\s*none/);
+  assert.match(sheet, /\.marker-window \.marker-value\s*\{[^}]*tabular-nums/);
+  assert.match(sheet, /\.marker-window \.marker-note\s*\{[^}]*\sheight:[^}]*line-height:/);
+  assert.doesNotMatch(sheet, /marker-note:empty/);
+});
+
+test("a selected card stays selected through time refreshes and a Play press", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], series: true });
+  const win = setup.windows[0];
+  const play = setup.window.document.createElement("button");
+  setup.host.append(play);
+  win.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  play.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  setup.markers.refresh();
+  setup.markers.refresh();
+
+  assert.equal(win.classList.contains("marker-selected"), true);
+  assert.equal(setup.pins[0].element.classList.contains("marker-selected"), true);
+});
+
+test("a time refresh scrolls the dock to a selected docked card that is out of view", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  setup.dock.scrollTop = 0;
+
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 400 + 120 + 8 - 300);
+
+  setup.dock.scrollTop = 900;
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 400 - 8);
+});
+
+test("a time refresh leaves a docked card that is fully in view where it is", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  setup.dock.scrollTop = 250;
+
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 250);
+});
+
+test("scrolling the dock by hand stops following for two seconds", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  await new Promise<void>((resolve) => setup.window.requestAnimationFrame(() => resolve()));
+  mock.timers.enable({ apis: ["Date"], now: 1000 });
+  context.after(() => mock.timers.reset());
+
+  setup.dock.scrollTop = 0;
+  setup.dock.dispatchEvent(new setup.window.Event("scroll"));
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 0);
+
+  mock.timers.tick(1999);
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 0);
+
+  mock.timers.tick(1);
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 400 + 120 + 8 - 300);
+});
+
+test("the dock's own follow scroll does not pause following", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  setup.dock.scrollTop = 0;
+  setup.markers.refresh();
+
+  setup.dock.dispatchEvent(new setup.window.Event("scroll"));
+  setup.dock.scrollTop = 0;
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 400 + 120 + 8 - 300);
+});
+
+test("a time refresh never scrolls the dock without a selection", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  setup.windows[0].dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  setup.map.emit("click", { lngLat: { lat: 0, lng: 0 }, originalEvent: { target: null } });
+  setup.dock.scrollTop = 0;
+
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 0);
+});
+
+test("a time refresh never scrolls the dock during a drag", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  dragStart(setup, setup.windows[0], 100, 100);
+  setup.dock.scrollTop = 0;
+
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 0);
+});
+
+test("a selected floating card keeps its position and stays on top through a refresh", async (context) => {
+  const setup = markerSetup(context, {
+    markers: [
+      { lat: 0, lng: 37, label: "A" },
+      { lat: 1, lng: 38, label: "B" },
+    ],
+  });
+  const [first] = setup.windows;
+  first.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  first.style.zIndex = "1";
+  const { left, top } = first.style;
+
+  setup.markers.refresh();
+
+  assert.equal(first.style.left, left);
+  assert.equal(first.style.top, top);
+  assert.ok(Number(first.style.zIndex) > 1);
+});
+
+test("a layer that reads nothing at first already has its row, which fills in later", async (context) => {
+  let late: LayerReading | null = null;
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(
+    fieldView(() => ({ title: "Rainfall", text: "12", unit: "mm", sourceNote: null }), SERIES_TIME),
+    fieldView(() => late, SERIES_TIME),
+  );
+  setup.markers.refresh();
+
+  assert.equal(windowRows(setup.host)[0].length, 2);
+
+  late = { title: "Wind", text: "3", unit: "m/s", sourceNote: null };
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0][1], ["Wind", "3 m/s", ""]);
+});
+
+test("a blend lists a row per input even while one input has no reading", async (context) => {
+  let readings = [reading("Rainfall", "12")];
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(blendView(() => readings));
+  setup.markers.refresh();
+
+  assert.equal(windowRows(setup.host)[0].length, 2);
+
+  readings = [reading("Rainfall", "12"), reading("Temperature", "9")];
+  setup.markers.refresh();
+
+  assert.deepEqual(
+    windowRows(setup.host)[0].map((row) => row[0]),
+    ["Rainfall", "Temperature"],
+  );
+
+  readings = [reading("Temperature", "9")];
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0], [
+    ["Rainfall", "12 mm", ""],
+    ["Temperature", "9 mm", ""],
+  ]);
+});
+
+test("an explicit Loading reading keeps the held value until the data arrives", async (context) => {
+  let text = "12";
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(fieldView(() => reading("Rainfall", text), SERIES_TIME));
+  setup.markers.refresh();
+
+  text = "Loading";
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0], [["Rainfall", "12 mm", ""]]);
+
+  text = "13";
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0], [["Rainfall", "13 mm", ""]]);
+});
+
+test("a slot that never had a value shows Loading for a Loading reading", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(fieldView(() => reading("Rainfall", "Loading"), SERIES_TIME));
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0], [["Rainfall", "Loading mm", ""]]);
+});
+
+test("marker cards ask layers to report missing time steps", async (context) => {
+  const received: (boolean | undefined)[] = [];
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(
+    fieldView((_lng, _lat, options) => {
+      received.push(options?.reportMissing);
+      return reading("Rainfall", "12");
+    }, SERIES_TIME),
+  );
+  setup.markers.refresh();
+
+  assert.equal(received.at(-1), true);
+});
+
+test("two blend inputs with the same title keep separate rows", async (context) => {
+  let readings = [reading("Same", "10"), reading("Same", "20")];
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(blendView(() => readings));
+  setup.markers.refresh();
+
+  assert.deepEqual(windowRows(setup.host)[0], [
+    ["Same", "10 mm", ""],
+    ["Same", "20 mm", ""],
+  ]);
+
+  readings = [reading("Same", "20")];
+  setup.markers.refresh();
+
+  assert.equal(windowRows(setup.host)[0].length, 2);
+});
+
+test("a note arriving on a row that never had one keeps the row's note line in place", async (context) => {
+  let note: string | null = null;
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
+  setup.views.push(
+    fieldView(() => ({ title: "Rainfall", text: "12", unit: "mm", sourceNote: note }), SERIES_TIME),
+  );
+  setup.markers.refresh();
+  const noteBox = setup.host.querySelector(".marker-note") as HTMLElement;
+
+  assert.equal(noteBox.hidden, false);
+  assert.equal(noteBox.textContent, "");
+
+  note = "Estimated";
+  setup.markers.refresh();
+
+  assert.equal(noteBox.textContent, "Estimated");
+});
+
+test("a finished user resize ends the watch so content growth never clamps", async (context) => {
+  const ro = installResizeObserver(context);
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  setup.window.innerWidth = 700;
+  dragWindow(setup, win, 500, 0);
+  stubRect(win, 408, 84, 200);
+  pressAt(setup, win, 670, 280);
+  setup.window.document.dispatchEvent(new setup.window.MouseEvent("mouseup", { bubbles: true }));
+
+  stubSize(win, 500, 200);
+  ro.fire(win);
+
+  assert.equal(win.style.left, "408px");
+});
+
+test("a window blur ends a user resize watch", async (context) => {
+  const ro = installResizeObserver(context);
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  setup.window.innerWidth = 700;
+  dragWindow(setup, win, 500, 0);
+  stubRect(win, 408, 84, 200);
+  pressAt(setup, win, 670, 280);
+  setup.window.dispatchEvent(new setup.window.Event("blur"));
+
+  stubSize(win, 500, 200);
+  ro.fire(win);
+
+  assert.equal(win.style.left, "408px");
+});
+
+test("destroying a card mid resize removes the document listeners", async (context) => {
+  const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }] });
+  const win = setup.windows[0];
+  stubRect(win, 408, 84, 200);
+  const documentHandlers = trackDocumentHandlers(setup);
+  pressAt(setup, win, 670, 280);
+
+  setup.markers.destroy();
+
+  for (const type of ["pointerup", "pointercancel", "mouseup"]) {
+    assert.equal(documentHandlers.removed.includes(type), true, type);
+  }
+});
+
+test("a selected card flush with the dock edge causes no scroll write across refreshes", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  const writes: number[] = [];
+  let scrollTop = 220;
+  Object.defineProperty(setup.dock, "scrollTop", {
+    get: () => scrollTop,
+    set: (next: number) => {
+      writes.push(next);
+      scrollTop = next;
+    },
+    configurable: true,
+  });
+
+  for (let refresh = 0; refresh < 3; refresh++) setup.markers.refresh();
+
+  assert.deepEqual(writes, []);
+});
+
+test("a selected card taller than the dock that spans it is left alone", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  Object.defineProperty(setup.windows[2], "offsetHeight", { value: 500, configurable: true });
+  setup.dock.scrollTop = 450;
+
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 450);
+});
+
+test("the reveal never scrolls past the end of the dock content", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  Object.defineProperty(setup.dock, "scrollHeight", { value: 520, configurable: true });
+  setup.dock.scrollTop = 0;
+
+  setup.markers.refresh();
+
+  assert.equal(setup.dock.scrollTop, 220);
+});
+
+test("selecting a card below or above the dock view reveals it with its margin", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  const [first, , third] = setup.windows;
+  Object.defineProperty(first, "offsetTop", { value: 0, configurable: true });
+  Object.defineProperty(first, "offsetHeight", { value: 120, configurable: true });
+
+  third.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  setup.dock.scrollTop = 0;
+  first.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  third.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(setup.dock.scrollTop, 400 + 120 + 8 - 300);
+
+  first.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(setup.dock.scrollTop, 0);
+});
+
+test("a docked card taller than the dock view is aligned at its top", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  Object.defineProperty(setup.windows[2], "offsetHeight", { value: 500, configurable: true });
+  setup.dock.scrollTop = 0;
+
+  setup.windows[2].dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+
+  assert.equal(setup.dock.scrollTop, 400 - 8);
+});
+
+test("a selection reveal measures again after the next frame", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  setup.dock.scrollTop = 0;
+  setup.windows[2].dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  Object.defineProperty(setup.windows[2], "offsetHeight", { value: 200, configurable: true });
+  await new Promise<void>((resolve) => setup.window.requestAnimationFrame(() => resolve()));
+
+  assert.equal(setup.dock.scrollTop, 400 + 200 + 8 - 300);
+});
+
+test("a user scroll before the queued selection reveal stops it scrolling back", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  await new Promise<void>((resolve) => setup.window.requestAnimationFrame(() => resolve()));
+  setup.dock.scrollTop = 300;
+  setup.windows[2].dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  setup.dock.scrollTop = 0;
+  setup.dock.dispatchEvent(new setup.window.Event("scroll"));
+  await new Promise<void>((resolve) => setup.window.requestAnimationFrame(() => resolve()));
+
+  assert.equal(setup.dock.scrollTop, 0);
+});
+
+test("undocking a selected card before the queued reveal leaves the dock where it is", async (context) => {
+  const setup = await selectedDockedSetup(context);
+  setup.dock.scrollTop = 0;
+  setup.windows[2].dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  setup.dock.scrollTop = 50;
+  const undockButton = [...setup.windows[2].querySelectorAll("button")].find(
+    (button) => button.textContent === "Undock",
+  )!;
+  undockButton.dispatchEvent(new setup.window.MouseEvent("click", { bubbles: true }));
+  await new Promise<void>((resolve) => setup.window.requestAnimationFrame(() => resolve()));
+
+  assert.equal(setup.dock.scrollTop, 50);
+});
+
 test("Show all layers lists a hidden view as loading beside the shown one", async (context) => {
   const setup = markerSetup(context, { markers: [{ lat: 0, lng: 37, label: "" }], readout: null });
   setup.views.push(
@@ -1279,7 +1896,10 @@ test("Show all layers lists a hidden view as loading beside the shown one", asyn
   );
   setup.markers.refresh();
 
-  assert.deepEqual(windowRows(setup.host)[0], [["Rainfall", "12 mm", ""]]);
+  assert.deepEqual(windowRows(setup.host)[0], [
+    ["Rainfall", "12 mm", ""],
+    ["View", "Loading", ""],
+  ]);
 
   setup.tools.setShowAllLayers(true);
   setup.markers.refresh();
@@ -1306,7 +1926,7 @@ function markerSetup(
     series = false,
     bbox = BBOX,
   }: {
-    markers?: { lat: number; lng: number; label: string }[];
+    markers?: { letter?: string; lat: number; lng: number; label: string }[];
     shift?: number;
     readout?: LayerView["readout"] | null;
     series?: boolean;
@@ -1330,7 +1950,7 @@ function markerSetup(
     off: new Set(),
     showAs: {},
     outline: { ...DEFAULT_OUTLINE },
-    markers: markers.map((marker) => ({ ...marker })),
+    markers: markers.map((marker, index) => ({ letter: markerLetter(index)!, ...marker })),
   });
 
   let step = "2026-09";
@@ -1377,6 +1997,41 @@ function markerSetup(
   };
 }
 
+// Three docked cards with the last selected, so the dock scrolls to reach it.
+async function selectedDockedSetup(context: { after(hook: () => void | Promise<void>): void }) {
+  const setup = markerSetup(context, {
+    markers: [
+      { lat: 0, lng: 37, label: "A" },
+      { lat: 1, lng: 38, label: "B" },
+      { lat: 2, lng: 39, label: "C" },
+    ],
+    series: true,
+  });
+  for (const win of setup.windows) dockByButton(setup, win);
+
+  const target = setup.windows[2];
+  Object.defineProperty(target, "offsetTop", { value: 400, configurable: true });
+  Object.defineProperty(target, "offsetHeight", { value: 120, configurable: true });
+  Object.defineProperty(setup.dock, "clientHeight", { value: 300, configurable: true });
+  Object.defineProperty(setup.dock, "scrollHeight", { value: 700, configurable: true });
+  await new Promise<void>((resolve) => setup.window.requestAnimationFrame(() => resolve()));
+
+  return setup;
+}
+
+function reading(title: string, text: string): LayerReading {
+  return { title, text, unit: "mm", sourceNote: null };
+}
+
+// A blend double that lists one reading per input, like the real blend's readouts.
+function blendView(readouts: () => LayerReading[]): LayerView {
+  return {
+    ...fieldView(() => null, SERIES_TIME),
+    inputIds: ["rain", "temperature"],
+    readouts,
+  } as LayerView;
+}
+
 function defaultReadout(): LayerReading {
   return { title: "Rainfall", text: "12", unit: "mm", sourceNote: null };
 }
@@ -1394,6 +2049,33 @@ function fieldView(
     legend: () => null,
     destroy: () => {},
   };
+}
+
+function clickName(setup: { window: Window }, name: HTMLElement) {
+  name.dispatchEvent(
+    new setup.window.PointerEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX: 50,
+      clientY: 50,
+      pointerId: 1,
+    }),
+  );
+  setup.window.document.dispatchEvent(
+    new setup.window.PointerEvent("pointerup", { bubbles: true, pointerId: 1 }),
+  );
+}
+
+function pressAt(setup: { window: Window }, target: HTMLElement, clientX: number, clientY: number) {
+  target.dispatchEvent(
+    new setup.window.PointerEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX,
+      clientY,
+      pointerId: 1,
+    }),
+  );
 }
 
 function dragStart(setup: { window: Window }, win: HTMLElement, clientX: number, clientY: number) {

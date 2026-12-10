@@ -280,13 +280,16 @@ export function storeSmoothing(datasetId: string, radiusCells: number): void {
 
 /** A marker pinned in a scene, with its coordinates and optional label. */
 export interface Marker {
+  letter: string; // A-J, owned by the marker for its life and the key of its pin colour
   lat: number; // rounded to 4 decimals, within ±90
   lng: number; // scene-frame longitude, canonical again when written
   label: string; // decoded and trimmed, empty when the pin shows its letter only
 }
 
-/** The most markers a link carries, lettered A-J by position. */
+/** The most markers a link carries, one for each letter A-J. */
 export const MAX_MARKERS = 10;
+
+const MARKER_LETTERS = "ABCDEFGHIJ";
 
 /** The most characters of a marker label that a link keeps. */
 export const MARKER_LABEL_CHARS = 32;
@@ -305,16 +308,35 @@ export const MARKER_COLORS = [
   "#17becf",
 ];
 
-/** The letter a marker pin shows by position, A for the first marker through J. */
+/** The letter at a position of the alphabet run, A at 0 through J at 9. */
 export function markerLetter(index: number): string | undefined {
   if (index < 0 || index >= MAX_MARKERS) return undefined;
 
   return String.fromCharCode("A".charCodeAt(0) + index);
 }
 
-/** The pin colour of a marker by position, matching its letter. */
+/** The pin colour of a letter's position, so a marker keeps its colour with its letter. */
 export function markerColor(index: number): string | undefined {
   return MARKER_COLORS[index];
+}
+
+/** The position of a marker letter in A-J, or -1 for anything else. */
+export function markerLetterIndex(letter: string): number {
+  return MARKER_LETTERS.indexOf(letter);
+}
+
+/** The first letter no marker owns, so a new pin reuses the gap a delete left. */
+export function lowestFreeLetter(markers: readonly Marker[]): string | undefined {
+  const taken = new Set(markers.map((marker) => marker.letter));
+
+  return Array.from(MARKER_LETTERS).find((letter) => !taken.has(letter));
+}
+
+/** Markers in letter order, which is the order links and windows list them. */
+export function sortByLetter(markers: readonly Marker[]): Marker[] {
+  return [...markers].sort(
+    (first, second) => markerLetterIndex(first.letter) - markerLetterIndex(second.letter),
+  );
 }
 
 /** The display choices of one scene that differ from the bundle's defaults. */
@@ -326,7 +348,7 @@ export interface SceneDisplay {
   showAs: Record<string, Draw>;
   /** The area outline's visibility, colour, and width. */
   outline: OutlineState;
-  /** Markers pinned in the scene, lettered A-J by position; empty when the link names none. */
+  /** Markers pinned in the scene, each owning a letter A-J; empty when the link names none. */
   markers?: Marker[];
 }
 
@@ -972,33 +994,64 @@ const HIGH_SURROGATE_MIN = 0xd800;
 const HIGH_SURROGATE_MAX = 0xdbff;
 
 /**
- * Read link markers against the scene bbox. Coordinates round to 4 decimals and labels decode
- * to 32 characters, while anything malformed, outside the bbox or past the cap of ten drops
- * with a true flag for the shared note. Without a bbox every valid marker stays, because the
- * area it must fall in is not known yet.
+ * Read link markers against the scene bbox. Items are `C~lat:lng[:label]`, and the older
+ * `lat:lng[:label]` still reads. Coordinates round to 4 decimals and labels decode to 32
+ * characters, while anything malformed, outside the bbox or past the cap of ten drops with a
+ * true flag for the shared note. Without a bbox every valid marker stays, because the area it
+ * must fall in is not known yet. A marker with no letter, a bad letter or a letter an earlier
+ * marker already owns takes the lowest letter that no marker in the link names.
  */
 export function parseMarkers(raw: string, bbox?: Bbox): { markers: Marker[]; dropped: boolean } {
-  const markers: Marker[] = [];
+  const items: { letter: string | null; marker: Omit<Marker, "letter"> }[] = [];
   let dropped = false;
 
   for (const item of raw.split(",")) {
     if (item === "") continue;
 
-    const marker = parseMarkerItem(item, bbox);
+    const { letter, body } = splitLetter(item);
+    const marker = parseMarkerItem(body, bbox);
 
-    if (!marker || markers.length >= MAX_MARKERS) {
+    if (!marker || items.length >= MAX_MARKERS) {
       dropped = true;
       continue;
     }
 
-    markers.push(marker);
+    items.push({ letter, marker });
   }
 
-  return { markers, dropped };
+  return { markers: assignLetters(items), dropped };
+}
+
+// A letter prefix is one character and a tilde, which no coordinate can start with.
+function splitLetter(item: string): { letter: string | null; body: string } {
+  if (item[1] !== "~") return { letter: null, body: item };
+
+  const letter = item[0];
+
+  return { letter: markerLetterIndex(letter) >= 0 ? letter : null, body: item.slice(2) };
+}
+
+// The first marker to name a letter keeps it, and the others fill the letters left over in order.
+function assignLetters(
+  items: { letter: string | null; marker: Omit<Marker, "letter"> }[],
+): Marker[] {
+  const claimed = new Set<string>();
+  const kept = items.map(({ letter }) => {
+    if (letter === null || claimed.has(letter)) return null;
+
+    claimed.add(letter);
+
+    return letter;
+  });
+  const spare = Array.from(MARKER_LETTERS).filter((letter) => !claimed.has(letter));
+
+  return sortByLetter(
+    items.map(({ marker }, index) => ({ letter: kept[index] ?? spare.shift() ?? "", ...marker })),
+  );
 }
 
 // Extra item fields are ignored, so a future fourth field still reads in an older link.
-function parseMarkerItem(item: string, bbox: Bbox | undefined): Marker | null {
+function parseMarkerItem(item: string, bbox: Bbox | undefined): Omit<Marker, "letter"> | null {
   const [latText, lngText, labelText] = item.split(":");
   const lat = readCoordinate(latText);
   const lng = readCoordinate(lngText);
@@ -1105,14 +1158,14 @@ function stripControls(text: string): string {
 }
 
 /**
- * Write markers for a link with 4 decimals and encoded labels, so the receiver reads back the
- * same pins. Longitudes return to canonical form because the loader shifts them again.
+ * Write markers for a link as `C~lat:lng[:label]` in letter order, with 4 decimals and encoded
+ * labels, so the receiver reads back the same pins. Longitudes return to canonical form because the loader shifts them again.
  */
 export function formatMarkers(markers: readonly Marker[]): string {
-  return markers
-    .map(({ lat, lng, label }) => {
+  return sortByLetter(markers)
+    .map(({ letter, lat, lng, label }) => {
       const rounded = canonicalLongitude(roundCoordinate(lng));
-      const point = `${formatCoordinate(lat)}:${formatCoordinate(rounded)}`;
+      const point = `${letter}~${formatCoordinate(lat)}:${formatCoordinate(rounded)}`;
       const name = normalizeMarkerLabel(label);
 
       return name === "" ? point : `${point}:${encodeURIComponent(name)}`;

@@ -84,7 +84,8 @@ A toolbar with three tools; Esc returns to Pointer.
   pin and its window. Each window floats over the free map area or docks into a stack under the
   toolbar; it can be moved, resized, collapsed, renamed, and deleted, and it shows that point's
   values at the scrubber's step, updating as the scrubber moves. Markers ride share links as
-  `markers=lat:lng[:label]` (at most 10); window positions and dock state stay out of the link.
+  `markers=C~lat:lng[:label]` with the marker's own letter (older `lat:lng[:label]` still reads;
+  at most 10); window positions and dock state stay out of the link.
   Later: a small chart of the full series.
 
 ### Data

@@ -35,6 +35,7 @@ const {
   loadStoredUnits,
   loadMapDetailsShown,
   markerColor,
+  lowestFreeLetter,
   markerLetter,
   MAX_MARKERS,
   MARKER_COLORS,
@@ -43,6 +44,7 @@ const {
   outlineCss,
   outlineWidthRamp,
   parseMarkers,
+  sortByLetter,
   rangeDecimals,
   recordMenuChange,
   resolveDisplay,
@@ -1430,23 +1432,28 @@ function useStorage(overrides: object = {}) {
 test("markers parse with labels and keep an empty token empty", () => {
   assert.deepEqual(parseMarkers(""), { markers: [], dropped: false });
   assert.deepEqual(parseMarkers("-1.2921:36.8219:Nairobi%20gauge"), {
-    markers: [{ lat: -1.2921, lng: 36.8219, label: "Nairobi gauge" }],
+    markers: [{ letter: "A", lat: -1.2921, lng: 36.8219, label: "Nairobi gauge" }],
     dropped: false,
   });
   assert.deepEqual(parseMarkers("1:2", [33, -5, 42, 5]).markers, []);
-  assert.deepEqual(parseMarkers("1:2").markers, [{ lat: 1, lng: 2, label: "" }]);
-  assert.deepEqual(parseMarkers("1:2:").markers, [{ lat: 1, lng: 2, label: "" }]);
+  assert.deepEqual(parseMarkers("1:2").markers, [{ letter: "A", lat: 1, lng: 2, label: "" }]);
+  assert.deepEqual(parseMarkers("1:2:").markers, [{ letter: "A", lat: 1, lng: 2, label: "" }]);
 });
 
 test("markers read up to 6 decimals and write 4 without trailing zeros", () => {
   assert.deepEqual(parseMarkers("1.123456:2.55555").markers, [
-    { lat: 1.1235, lng: 2.5556, label: "" },
+    { letter: "A", lat: 1.1235, lng: 2.5556, label: "" },
   ]);
   assert.deepEqual(parseMarkers("1.1234567:2").dropped, true);
-  assert.deepEqual(parseMarkers("-0.4:36.95").markers, [{ lat: -0.4, lng: 36.95, label: "" }]);
-  assert.equal(formatMarkers([{ lat: 1.1235, lng: 2.5556, label: "" }]), "1.1235:2.5556");
-  assert.equal(formatMarkers([{ lat: -0.4, lng: 36.95, label: "" }]), "-0.4:36.95");
-  assert.equal(formatMarkers([{ lat: 5, lng: -0.00004, label: "" }]), "5:0");
+  assert.deepEqual(parseMarkers("-0.4:36.95").markers, [
+    { letter: "A", lat: -0.4, lng: 36.95, label: "" },
+  ]);
+  assert.equal(
+    formatMarkers([{ letter: "A", lat: 1.1235, lng: 2.5556, label: "" }]),
+    "A~1.1235:2.5556",
+  );
+  assert.equal(formatMarkers([{ letter: "A", lat: -0.4, lng: 36.95, label: "" }]), "A~-0.4:36.95");
+  assert.equal(formatMarkers([{ letter: "A", lat: 5, lng: -0.00004, label: "" }]), "A~5:0");
 });
 
 test("malformed markers drop with the note while extra fields read on", () => {
@@ -1459,12 +1466,12 @@ test("malformed markers drop with the note while extra fields read on", () => {
 
   assert.equal(parseMarkers("1:2,abc,3:4").dropped, true);
   assert.deepEqual(parseMarkers("1:2,abc,3:4").markers, [
-    { lat: 1, lng: 2, label: "" },
-    { lat: 3, lng: 4, label: "" },
+    { letter: "A", lat: 1, lng: 2, label: "" },
+    { letter: "B", lat: 3, lng: 4, label: "" },
   ]);
 
   // A future fourth field stays readable, so links never break for an older reader.
-  assert.deepEqual(parseMarkers("1:2:x:y").markers, [{ lat: 1, lng: 2, label: "x" }]);
+  assert.deepEqual(parseMarkers("1:2:x:y").markers, [{ letter: "A", lat: 1, lng: 2, label: "x" }]);
   assert.equal(parseMarkers("1:2:x:y").dropped, false);
 });
 
@@ -1476,18 +1483,20 @@ test("latitudes outside ±90 drop while the poles stay", () => {
 });
 
 test("longitudes wrap to canonical form and shift into an antimeridian bbox", () => {
-  assert.deepEqual(parseMarkers("0:181.5").markers, [{ lat: 0, lng: -178.5, label: "" }]);
-  assert.deepEqual(parseMarkers("0:-180").markers, [{ lat: 0, lng: -180, label: "" }]);
+  assert.deepEqual(parseMarkers("0:181.5").markers, [
+    { letter: "A", lat: 0, lng: -178.5, label: "" },
+  ]);
+  assert.deepEqual(parseMarkers("0:-180").markers, [{ letter: "A", lat: 0, lng: -180, label: "" }]);
 
   const bbox: [number, number, number, number] = [179, -5, 181, 5];
-  const parsed = parseMarkers("-1:179.9:A,0:-179.9:B", bbox);
+  const parsed = parseMarkers("A~-1:179.9:A,B~0:-179.9:B", bbox);
 
   assert.deepEqual(parsed.markers, [
-    { lat: -1, lng: 179.9, label: "A" },
-    { lat: 0, lng: 180.1, label: "B" },
+    { letter: "A", lat: -1, lng: 179.9, label: "A" },
+    { letter: "B", lat: 0, lng: 180.1, label: "B" },
   ]);
   assert.equal(parsed.dropped, false);
-  assert.equal(formatMarkers(parsed.markers), "-1:179.9:A,0:-179.9:B");
+  assert.equal(formatMarkers(parsed.markers), "A~-1:179.9:A,B~0:-179.9:B");
 
   const again = parseMarkers(formatMarkers(parsed.markers), bbox);
 
@@ -1500,24 +1509,32 @@ test("markers outside the bbox drop while the area mask is not checked", () => {
   assert.equal(parseMarkers("0:0", bbox).dropped, true);
   assert.deepEqual(parseMarkers("0:0", bbox).markers, []);
   assert.equal(parseMarkers("0:37", bbox).dropped, false);
-  assert.deepEqual(parseMarkers("0:37", bbox).markers, [{ lat: 0, lng: 37, label: "" }]);
+  assert.deepEqual(parseMarkers("0:37", bbox).markers, [
+    { letter: "A", lat: 0, lng: 37, label: "" },
+  ]);
   assert.equal(parseMarkers("0:0").dropped, false);
 });
 
 test("labels decode, strip controls, trim and keep 32 characters", () => {
-  assert.deepEqual(parseMarkers("1:2:caf%C3%A9").markers, [{ lat: 1, lng: 2, label: "café" }]);
-  assert.deepEqual(parseMarkers(`1:2:${encodeURIComponent("a,b:c%d&e")}`).markers, [
-    { lat: 1, lng: 2, label: "a,b:c%d&e" },
+  assert.deepEqual(parseMarkers("1:2:caf%C3%A9").markers, [
+    { letter: "A", lat: 1, lng: 2, label: "café" },
   ]);
-  assert.deepEqual(parseMarkers("1:2:%00hi%7F").markers, [{ lat: 1, lng: 2, label: "hi" }]);
-  assert.deepEqual(parseMarkers("1:2:%20%20").markers, [{ lat: 1, lng: 2, label: "" }]);
+  assert.deepEqual(parseMarkers(`1:2:${encodeURIComponent("a,b:c%d&e")}`).markers, [
+    { letter: "A", lat: 1, lng: 2, label: "a,b:c%d&e" },
+  ]);
+  assert.deepEqual(parseMarkers("1:2:%00hi%7F").markers, [
+    { letter: "A", lat: 1, lng: 2, label: "hi" },
+  ]);
+  assert.deepEqual(parseMarkers("1:2:%20%20").markers, [
+    { letter: "A", lat: 1, lng: 2, label: "" },
+  ]);
   assert.deepEqual(parseMarkers(`1:2:${"x".repeat(40)}`).markers, [
-    { lat: 1, lng: 2, label: "x".repeat(32) },
+    { letter: "A", lat: 1, lng: 2, label: "x".repeat(32) },
   ]);
   assert.equal(parseMarkers("1:2:a%ZZ").dropped, true);
   assert.equal(
-    formatMarkers([{ lat: 1, lng: 2, label: "a,b:c%d&e" }]),
-    `1:2:${encodeURIComponent("a,b:c%d&e")}`,
+    formatMarkers([{ letter: "A", lat: 1, lng: 2, label: "a,b:c%d&e" }]),
+    `A~1:2:${encodeURIComponent("a,b:c%d&e")}`,
   );
 });
 
@@ -1531,16 +1548,20 @@ test("latitudes immediately outside the poles drop before rounding", () => {
 });
 
 test("writing and repeated parsing stay canonical on either side of the antimeridian", () => {
-  assert.equal(formatMarkers([{ lat: 0, lng: 179.999999, label: "" }]), "0:-180");
-  assert.equal(formatMarkers([{ lat: 0, lng: -179.999999, label: "" }]), "0:-180");
-  assert.deepEqual(parseMarkers("0:179.999999").markers, [{ lat: 0, lng: -180, label: "" }]);
-  assert.deepEqual(parseMarkers("0:-179.999999").markers, [{ lat: 0, lng: -180, label: "" }]);
+  assert.equal(formatMarkers([{ letter: "A", lat: 0, lng: 179.999999, label: "" }]), "A~0:-180");
+  assert.equal(formatMarkers([{ letter: "A", lat: 0, lng: -179.999999, label: "" }]), "A~0:-180");
+  assert.deepEqual(parseMarkers("0:179.999999").markers, [
+    { letter: "A", lat: 0, lng: -180, label: "" },
+  ]);
+  assert.deepEqual(parseMarkers("0:-179.999999").markers, [
+    { letter: "A", lat: 0, lng: -180, label: "" },
+  ]);
 
   const bbox: [number, number, number, number] = [179, -5, 181, 5];
   const parsed = parseMarkers("0:179.999999", bbox);
 
   assert.equal(parsed.dropped, false);
-  assert.deepEqual(parsed.markers, [{ lat: 0, lng: 180, label: "" }]);
+  assert.deepEqual(parsed.markers, [{ letter: "A", lat: 0, lng: 180, label: "" }]);
   assert.deepEqual(parseMarkers(formatMarkers(parsed.markers), bbox), parsed);
 });
 
@@ -1549,13 +1570,16 @@ test("an emoji crossing the label limit survives parsing and a later share link"
   const parsed = parseMarkers(`0:0:${encodeURIComponent(label)}`);
 
   assert.equal(parsed.dropped, false);
-  assert.deepEqual(parsed.markers, [{ lat: 0, lng: 0, label: `${"x".repeat(31)}😀` }]);
+  assert.deepEqual(parsed.markers, [{ letter: "A", lat: 0, lng: 0, label: `${"x".repeat(31)}😀` }]);
 
   const written = formatMarkers(parsed.markers);
   const again = parseMarkers(written);
 
   assert.deepEqual(again, parsed);
-  assert.equal(formatMarkers([{ lat: 0, lng: 0, label: "x".repeat(40) }]), `0:0:${"x".repeat(32)}`);
+  assert.equal(
+    formatMarkers([{ letter: "A", lat: 0, lng: 0, label: "x".repeat(40) }]),
+    `A~0:0:${"x".repeat(32)}`,
+  );
 });
 
 test("at most ten markers ride a link with the extras dropped", () => {
@@ -1565,6 +1589,63 @@ test("at most ten markers ride a link with the extras dropped", () => {
   assert.equal(parsed.markers.length, MAX_MARKERS);
   assert.equal(parsed.dropped, true);
   assert.equal(parseMarkers(raw.split(",").slice(0, 10).join(",")).dropped, false);
+});
+
+test("letters ride the link and survive a round trip in letter order", () => {
+  const raw = "C~1:2:three,A~3:4,J~5:6:last";
+  const parsed = parseMarkers(raw);
+
+  assert.deepEqual(
+    parsed.markers.map((marker) => marker.letter),
+    ["A", "C", "J"],
+  );
+  assert.equal(formatMarkers(parsed.markers), "A~3:4,C~1:2:three,J~5:6:last");
+  assert.deepEqual(parseMarkers(formatMarkers(parsed.markers)), parsed);
+});
+
+test("old links without letters read in order and skip the letters named elsewhere", () => {
+  const parsed = parseMarkers("1:2,A~3:4,5:6");
+
+  assert.deepEqual(
+    parsed.markers.map((marker) => [marker.letter, marker.lat]),
+    [
+      ["A", 3],
+      ["B", 1],
+      ["C", 5],
+    ],
+  );
+  assert.equal(parsed.dropped, false);
+});
+
+test("duplicate and invalid letters take the lowest free letter without dropping", () => {
+  const parsed = parseMarkers("B~1:2,B~3:4,Z~5:6,b~7:8");
+
+  assert.deepEqual(
+    parsed.markers.map((marker) => [marker.letter, marker.lat]),
+    [
+      ["A", 3],
+      ["B", 1],
+      ["C", 5],
+      ["D", 7],
+    ],
+  );
+  assert.equal(parsed.dropped, false);
+  assert.equal(parseMarkers("1:2:a~b").markers[0].label, "a~b");
+});
+
+test("a new marker takes the lowest free letter and sorting follows the letters", () => {
+  const marker = (letter: string) => ({ letter, lat: 0, lng: 0, label: "" });
+
+  assert.equal(lowestFreeLetter([]), "A");
+  assert.equal(lowestFreeLetter([marker("A"), marker("C")]), "B");
+  assert.equal(
+    lowestFreeLetter(MARKER_COLORS.map((_, index) => marker(markerLetter(index)!))),
+    undefined,
+  );
+  assert.deepEqual(
+    sortByLetter([marker("D"), marker("A")]).map((item) => item.letter),
+    ["A", "D"],
+  );
 });
 
 test("marker letters run A to J with a matching fixed colour", () => {
@@ -1592,9 +1673,9 @@ test("resolved markers ride the link and dropped ones raise the note", () => {
     bbox,
   );
 
-  assert.deepEqual(kept.display.markers, [{ lat: 0, lng: 37, label: "base" }]);
+  assert.deepEqual(kept.display.markers, [{ letter: "A", lat: 0, lng: 37, label: "base" }]);
   assert.equal(kept.dropped, false);
-  assert.ok(formatDisplayParams(kept.display, LAYERS).includes("&markers=0:37:base"));
+  assert.ok(formatDisplayParams(kept.display, LAYERS).includes("&markers=A~0:37:base"));
 
   const lost = resolveDisplay(
     LAYERS,

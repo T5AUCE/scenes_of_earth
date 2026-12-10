@@ -938,6 +938,8 @@ function watchDocking(roots: SceneRoots): () => void {
 
     const updateDocking = () => {
       const footer = document.querySelector(".maplibregl-ctrl-bottom-left");
+      // The scale is lifted by a transform, so its box lies outside the footer's own rectangle.
+      const scale = document.querySelector(".maplibregl-ctrl-scale");
       // Only overlapping chrome lifts the column so the desktop gap stays at 8 px.
       const dockBottom = Math.max(
         DOCK_GAP_PX,
@@ -949,6 +951,7 @@ function watchDocking(roots: SceneRoots): () => void {
       const markerBottom = Math.max(
         DOCK_GAP_PX,
         bottomExtent(footer) + DOCK_GAP_PX,
+        bottomExtent(scale) + DOCK_GAP_PX,
         bottomExtent(roots.timeBar) + DOCK_GAP_PX,
       );
       root.style.setProperty("--marker-dock-bottom", `${markerBottom}px`);
@@ -961,6 +964,10 @@ function watchDocking(roots: SceneRoots): () => void {
     const footer = document.querySelector(".maplibregl-ctrl-bottom-left");
 
     if (footer instanceof Element) observer.observe(footer);
+
+    const scale = document.querySelector(".maplibregl-ctrl-scale");
+
+    if (scale instanceof Element) observer.observe(scale);
 
     window.addEventListener("resize", updateDocking);
     updateDocking();

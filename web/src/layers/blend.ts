@@ -129,6 +129,7 @@ class Blend implements BlendView {
   private displayedSteps: [number, number] | null = null;
   private displayedKey: string | null = null;
   private readonly readoutRows: LayerReading[] = [];
+  private readonly paintWaiting = new Set<() => void>();
   private readonly combined: LayerReading;
   private activePaint: AbortController | null = null;
   /** Pairs decoded for hidden Inspect and marker reads, kept apart from painted pairs. */
@@ -136,6 +137,7 @@ class Blend implements BlendView {
   private readonly silentWaiting = new Map<string, Set<() => void>>();
   /** The hidden steps and key of the scrubber time, refreshed once per setTime. */
   private silentSteps: [number, number] | null = null;
+  private readonly guardedReady = new WeakMap<() => void, () => void>();
   private silentKey: string | null = null;
   private readonly silentLoading: [LayerReading, LayerReading];
   private readonly silentMissing: [LayerReading, LayerReading];
@@ -310,6 +312,7 @@ class Blend implements BlendView {
     this.displayedSteps = this.stepsAt(requestTime);
     this.displayedKey = key;
     this.fade.show(key, () => image);
+    this.notifyPaintWaiting();
 
     // The hidden sources prepare under the zoom gate, so the first visible render skips them.
     for (const id of this.fadeIds) await warmHiddenRaster(this.context.map, id, signal);
@@ -369,20 +372,29 @@ class Blend implements BlendView {
         this.readoutRows.length = 0;
         return this.readoutRows;
       }
-      return this.silentReadouts(lng, lat, options?.onReady);
+      return this.silentReadouts(lng, lat, options);
     }
     const steps = this.displayedSteps;
     const key = this.displayedKey;
     this.readoutRows.length = 0;
-    if (!steps || key === null) return this.readoutRows;
 
-    const pair = this.paintedPairs.get(key);
-    if (!pair) return this.readoutRows;
+    const pair = key === null ? undefined : this.paintedPairs.get(key);
+    if (!steps || !pair) {
+      if (options?.onReady) this.paintWaiting.add(options.onReady);
+      if (options?.reportMissing) {
+        const shown = this.shownTime === null ? null : this.stepsAt(this.shownTime);
+        this.pushMissingSteps(steps ?? shown, lng, lat, options);
+      }
+      return this.readoutRows;
+    }
 
     for (let index = 0; index < this.halves.length; index++) {
       const half = this.halves[index];
       const step = steps[index];
-      if (step < 0) continue;
+      if (step < 0) {
+        this.pushMissingStep(index, lng, lat, options);
+        continue;
+      }
 
       const mask = half.mask();
       const cell =
@@ -402,22 +414,69 @@ class Blend implements BlendView {
     return this.readoutRows;
   }
 
+  // Only a marker asks for these, since it keeps a half's last value until told it has none.
+  private pushMissingStep(index: number, lng: number, lat: number, options?: ReadoutOptions) {
+    if (!options?.reportMissing) return;
+
+    const half = this.halves[index];
+    const mask = half.mask(this.whileAlive(options.onReady));
+    const cell =
+      mask === null ? null : areaCell(half.layer.grid, this.context.shift, lng, lat, mask);
+    if (cell !== null) this.readoutRows.push(this.silentMissing[index]);
+  }
+
+  // A half's mask keeps its waiting list after destroy, so a wait must check the layer lives.
+  private whileAlive(onReady?: () => void) {
+    if (!onReady) return undefined;
+
+    let guarded = this.guardedReady.get(onReady);
+    if (!guarded) {
+      guarded = () => {
+        if (this.alive) onReady();
+      };
+      this.guardedReady.set(onReady, guarded);
+    }
+
+    return guarded;
+  }
+
+  private pushMissingSteps(
+    steps: [number, number] | null,
+    lng: number,
+    lat: number,
+    options?: ReadoutOptions,
+  ) {
+    if (!options?.reportMissing || !steps) return;
+
+    for (let index = 0; index < steps.length; index++) {
+      if (steps[index] < 0) this.pushMissingStep(index, lng, lat, options);
+    }
+  }
+
   // Hidden reads decode without drawing, notifying only for the current time.
-  private silentReadouts(lng: number, lat: number, onReady?: () => void): LayerReading[] {
+  private silentReadouts(lng: number, lat: number, options?: ReadoutOptions): LayerReading[] {
+    const onReady = options?.onReady;
     this.readoutRows.length = 0;
     const time = this.shownTime;
     if (time === null || !this.alive) return this.readoutRows;
 
     const steps = this.silentSteps;
     const key = this.silentKey;
-    if (!steps || key === null) return this.readoutRows;
+    if (!steps) return this.readoutRows;
+    if (key === null) {
+      this.pushMissingSteps(steps, lng, lat, options);
+      return this.readoutRows;
+    }
 
     const pair = this.silentPairs.get(key);
     if (!pair) {
       // Masks that already failed end their halves at once, with nothing left to wait for.
       if (this.halves.every((half, index) => steps[index] < 0 || half.maskState === "failed")) {
         for (let index = 0; index < this.halves.length; index++) {
-          if (steps[index] < 0) continue;
+          if (steps[index] < 0) {
+            this.pushMissingStep(index, lng, lat, options);
+            continue;
+          }
           this.readoutRows.push(this.silentMissing[index]);
         }
         return this.readoutRows;
@@ -432,7 +491,10 @@ class Blend implements BlendView {
       if (onReady) waiting.add(onReady);
 
       for (let index = 0; index < this.halves.length; index++) {
-        if (steps[index] < 0) continue;
+        if (steps[index] < 0) {
+          this.pushMissingStep(index, lng, lat, options);
+          continue;
+        }
         const half = this.halves[index];
         // A rejected mask never loads, so that half ends there instead of waiting forever.
         if (half.maskState === "failed") {
@@ -449,7 +511,10 @@ class Blend implements BlendView {
     for (let index = 0; index < this.halves.length; index++) {
       const half = this.halves[index];
       const step = steps[index];
-      if (step < 0) continue;
+      if (step < 0) {
+        this.pushMissingStep(index, lng, lat, options);
+        continue;
+      }
 
       if (half.maskState === "failed") {
         this.readoutRows.push(this.silentMissing[index]);
@@ -545,6 +610,7 @@ class Blend implements BlendView {
     this.paintedPairs.clear();
     this.silentPairs.clear();
     this.silentWaiting.clear();
+    this.paintWaiting.clear();
     this.readoutRows.length = 0;
     this.activePaint?.abort();
     this.activePaint = null;
@@ -716,6 +782,13 @@ class Blend implements BlendView {
     this.displayedSteps = this.stepsAt(requestTime);
     this.displayedKey = key;
     this.fade.show(key, () => image);
+    this.notifyPaintWaiting();
+  }
+
+  private notifyPaintWaiting() {
+    const waiting = [...this.paintWaiting];
+    this.paintWaiting.clear();
+    for (const onReady of waiting) onReady();
   }
 
   /** Paint both inputs through the shared sliced painter used to prepare scene entry. */

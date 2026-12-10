@@ -502,10 +502,10 @@ test("linked markers resolve against the scene bbox and ride the link", async ()
   const inside = mountTwoLayers(true, [], "", {}, {}, undefined, "0:0");
 
   assert.deepEqual(inside.mounted.store.getSnapshot().display.markers, [
-    { lat: 0, lng: 0, label: "" },
+    { letter: "A", lat: 0, lng: 0, label: "" },
   ]);
   assert.ok(
-    formatDisplayParams(inside.mounted.store.getSnapshot().display, []).includes("&markers=0:0"),
+    formatDisplayParams(inside.mounted.store.getSnapshot().display, []).includes("&markers=A~0:0"),
   );
 
   inside.mounted.unmount();
